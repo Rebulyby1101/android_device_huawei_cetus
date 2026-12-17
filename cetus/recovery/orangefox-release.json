@@ -1,0 +1,35 @@
+{
+  "required_release": "R12.1",
+  "release_type": "community",
+  "mechanism": "legacy-FOX_VERSION",
+  "components": {
+    "recovery": {
+      "repository": "https://gitlab.com/OrangeFox/bootable/Recovery.git",
+      "revision": "a120c3f76faa1f436acb52aa51467e7dfba0a236"
+    },
+    "vendor": {
+      "repository": "https://gitlab.com/OrangeFox/vendor/recovery.git",
+      "revision": "7a8bd2f9e85df6a9de089cfcdb1ce13568dcdbfe",
+      "provenance": "Historical vendor baseline dated 2023-01-11, fetched from the official repository at the exact revision. Two runtime scripts match the R12.1_V15 reference image byte for byte. Full vendor binary correspondence remains unverified.",
+      "runtime_script_matches": [
+        {
+          "source_path": "FoxExtras/sbin/foxstart.sh",
+          "reference_image_path": "sbin/foxstart.sh",
+          "sha256": "5cc72c84d27fbe93b5c070808d20dee1b66e38bcea88ea444c28e565bea227dd"
+        },
+        {
+          "source_path": "FoxExtras/FFiles/OF_avb20/OF_avb20.sh",
+          "reference_image_path": "FFiles/OF_avb20/OF_avb20.sh",
+          "sha256": "f67869b19c3f92d46b12574dbb9c6f460d26d9c4c64cf8e1928e4d41ea6caa2d"
+        }
+      ]
+    }
+  },
+  "reference": {
+    "repository": "https://github.com/Wishmasterflo/device_oneplus_opkona",
+    "tag": "R12.1_V15",
+    "device_tree_revision": "b36f6be218f18b7bb720caf8152208fb09666586",
+    "image_sha256": "aa69c2065e7ffe3ed086207cee369d1b9e0a49d84d5be0ad20953e041f85f4a9",
+    "code_base": "2023-02-01 (a120c3f7)"
+  }
+}

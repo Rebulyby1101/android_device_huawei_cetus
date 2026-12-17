@@ -1,0 +1,44 @@
+# Huawei Mate 50 device tree
+
+This repository contains the LineageOS 24 device configuration for the Huawei Mate 50 CET-AL00 (`cetus`, Qualcomm `taro` / SM8475).
+
+## Current status
+
+Bring-up is experimental. The device currently uses its factory Android 12 vendor implementation (API 31). The LineageOS 24 system build is still in progress, and a LineageOS system image has not yet been validated on the phone. Recovery configuration and diagnostic scripts are included, with recovery-image validation tracked separately from the system build.
+
+## Repository contents
+
+- `AndroidProducts.mk`, `BoardConfig.mk`, `device.mk`, and `lineage_cetus.mk` define the device and product configuration.
+- `overlay/` contains device-specific framework resource overlays.
+- `proprietary-files.txt` lists the factory files used to generate the matching vendor repository.
+- `recovery/` and `twrp_cetus.mk` contain recovery configuration and device-specific recovery init scripts.
+- `sepolicy/` and `system.prop` contain device policy and system properties.
+
+The matching proprietary files are maintained separately in the private `android_vendor_huawei_cetus` repository. The Huawei kernel source archive and local kernel build metadata are maintained outside this device-tree repository. This repository does not contain a complete kernel source tree.
+
+## Build
+
+Initialize a LineageOS 24 source tree and add the private Mate 50 manifest before syncing. The manifest installs this repository at `device/huawei/cetus` and the matching vendor files at `vendor/huawei/cetus`.
+
+```bash
+repo init -u https://github.com/LineageOS/android.git -b lineage-24.0
+mkdir -p .repo/local_manifests
+# Fetch mate50.xml from the private mate50-lineageos24-manifest repository
+# and place it in .repo/local_manifests/ before syncing.
+repo sync
+source build/envsetup.sh
+breakfast cetus
+m systemimage
+```
+
+The current product targets a system image using the factory vendor stack. Successful compilation, installation, and device boot are separate validation steps.
+
+## Device
+
+| Property | Value |
+| --- | --- |
+| Model | Huawei Mate 50 CET-AL00 |
+| Device codename | `cetus` |
+| Platform | Qualcomm `taro` / SM8475 |
+| Vendor base | Android 12 / API 31 |
+| LineageOS branch | `lineage-24.0` |

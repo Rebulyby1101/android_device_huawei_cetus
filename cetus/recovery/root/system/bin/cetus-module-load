@@ -1,0 +1,90 @@
+#!/system/bin/sh
+# Load the captured factory modules before recovery probes touch and power.
+set +e
+
+LOG_DIR=/log/recovery
+FALLBACK_DIR=/cetus-logs
+FALLBACK_LOG=$FALLBACK_DIR/module-load.log
+MODULE_DIR=/lib/modules
+MODPROBE=/system/bin/modprobe
+
+mkdir -p "$FALLBACK_DIR"
+: > "$FALLBACK_LOG"
+
+log_line() {
+    printf '%s\n' "$1" >> "$FALLBACK_LOG"
+    if [ -d "$LOG_DIR" ]; then
+        printf '%s\n' "$1" >> "$LOG_DIR/module-load.log"
+    fi
+}
+
+mirror_log() {
+    if [ -d "$LOG_DIR" ]; then
+        cp -f "$FALLBACK_LOG" "$LOG_DIR/module-load.log" 2>/dev/null
+    fi
+}
+
+log_line "Cetus recovery module loader"
+log_line "$(date)"
+log_line "module directory: $MODULE_DIR"
+log_line "kernel: $(uname -a)"
+
+if [ ! -x "$MODPROBE" ]; then
+    MODPROBE=/sbin/modprobe
+fi
+if [ ! -x "$MODPROBE" ]; then
+    log_line "modprobe is unavailable"
+    setprop sys.cetus.modules.failed_count 1
+    setprop sys.cetus.modules.ready 1
+    mirror_log
+    exit 0
+fi
+
+if [ ! -f "$MODULE_DIR/modules.load.cetus" ]; then
+    log_line "missing $MODULE_DIR/modules.load.cetus"
+    setprop sys.cetus.modules.failed_count 1
+    setprop sys.cetus.modules.ready 1
+    mirror_log
+    exit 0
+fi
+
+failed=0
+modprobe_ok=0
+listed=0
+while IFS= read -r module; do
+    case "$module" in
+        ""|\#*)
+            continue
+            ;;
+    esac
+    module_file=${module##*/}
+    module_name=${module_file%.ko}
+    module_name=$(printf '%s' "$module_name" | tr '-' '_')
+    log_line "loading $module"
+    "$MODPROBE" -d "$MODULE_DIR" "$module" >> "$FALLBACK_LOG" 2>&1
+    result=$?
+    if [ "$result" -ne 0 ]; then
+        failed=$((failed + 1))
+        module_state=absent
+    else
+        modprobe_ok=$((modprobe_ok + 1))
+        if [ -d "/sys/module/$module_name" ]; then
+            listed=$((listed + 1))
+            module_state=present
+        else
+            module_state=not-listed
+        fi
+    fi
+    log_line "result=$result sys_module=$module_state module=$module"
+    mirror_log
+done < "$MODULE_DIR/modules.load.cetus"
+
+log_line "modprobe_ok=$modprobe_ok sys_modules_listed=$listed failed=$failed"
+setprop sys.cetus.modules.failed_count "$failed"
+setprop sys.cetus.modules.loaded_count "$listed"
+setprop sys.cetus.modules.modprobe_ok_count "$modprobe_ok"
+sync
+log_line "$(date) modules ready"
+mirror_log
+setprop sys.cetus.modules.ready 1
+exit 0

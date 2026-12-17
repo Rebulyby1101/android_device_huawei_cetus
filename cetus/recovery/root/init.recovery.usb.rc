@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Keep USB disabled until cetus-usb-init finds a physical UDC and loads the gadget.
+# Recovery init handles ConfigFS and FunctionFS after the readiness properties change.
+on init
+    setprop sys.cetus.usb.configfs_ready 0
+    setprop sys.usb.ffs.ready 0
+    setprop sys.cetus.usb.controller_ready 0
+    setprop sys.cetus.usb.udc_ready 0
+    setprop sys.cetus.usb.ready 0
+    setprop sys.cetus.usb.failure 0
+
+on boot
+    start cetus-usb-init
+
+service cetus-usb-init /system/bin/sh /system/bin/cetus-usb-init
+    class core
+    user root
+    group root
+    oneshot
+    disabled
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg

@@ -1,0 +1,34 @@
+#!/system/bin/sh
+set +e
+
+LOG_DIR=/cetus-logs
+LOG_FILE=$LOG_DIR/aptouch.log
+mkdir -p "$LOG_DIR"
+
+# THP userspace initialization can create the touch input device.
+# Record existing devices and let aptouch start without an input-event prerequisite.
+{
+    echo "Cetus aptouch daemon"
+    date
+    echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+    echo "odm.thp.service_enable=$(getprop odm.thp.service_enable)"
+    echo "odm.thp.unlimited_memory=$(getprop odm.thp.unlimited_memory)"
+    echo "input_nodes="
+    ls -l /dev/input 2>/dev/null
+    echo "touch_modules="
+    grep -Ei 'thp|touch|goodix|focaltech|synaptics|novatek' /proc/modules
+    echo "touch_devices="
+    for node in /sys/bus/spi/devices/* /sys/bus/platform/devices/*touch* /sys/bus/platform/devices/*thp*; do
+        [ -e "$node" ] || continue
+        echo "$node"
+        if [ -L "$node/driver" ]; then
+            readlink "$node/driver"
+        else
+            echo "driver=unbound"
+        fi
+    done
+} > "$LOG_FILE" 2>&1
+if [ -d /log/recovery ]; then
+    cp -f "$LOG_FILE" /log/recovery/aptouch.log 2>/dev/null
+fi
+exec /cetus/bin/linker64 /cetus/bin/aptouch_daemon >> "$LOG_FILE" 2>&1

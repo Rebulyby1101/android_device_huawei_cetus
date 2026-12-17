@@ -1,0 +1,241 @@
+#!/system/bin/sh
+# Persist each recovery boot before hardware and USB initialization completes.
+set +e
+umask 077
+LOG_ROOT=/log/twrp
+FALLBACK_DIR=/cetus-logs
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+case "$BOOT_ID" in
+    ""|*[!a-zA-Z0-9._-]*) BOOT_ID=unknown-$$ ;;
+esac
+LOG_DIR=$LOG_ROOT/$BOOT_ID
+CAPTURE_FILES="boot.txt init-ramdisk.log runtime-fdt.dtb module-load.log adsp-init.log hardware-readiness.log recovery-start.log recovery-start-state.log debug-reboot.log usb-init.log aptouch.log input-devices.log loaded-modules.log hardware-state.log dmesg.log mounts.log twrp-recovery.log logcat.log collector.log"
+mkdir -p "$FALLBACK_DIR"
+
+copy_fallback() {
+    grep -q ' /log ext4 ' /proc/mounts || return 1
+    [ ! -L "$LOG_ROOT" ] && [ ! -L "$LOG_DIR" ] || return 1
+    mkdir -p "$LOG_DIR" || return 1
+    chmod 0755 "$LOG_ROOT" "$LOG_DIR"
+    if [ ! -e "$LOG_ROOT/latest" ] || [ -L "$LOG_ROOT/latest" ]; then
+        ln -sfn "$BOOT_ID" "$LOG_ROOT/latest"
+    fi
+
+    local copied=0 failed=0 name source_file temporary_file
+    for name in $CAPTURE_FILES capture-manifest.txt; do
+        source_file="$FALLBACK_DIR/$name"
+        [ -s "$source_file" ] || continue
+        temporary_file="$LOG_DIR/$name.tmp.$$"
+        if cp -f "$source_file" "$temporary_file" 2>/dev/null &&
+           mv -f "$temporary_file" "$LOG_DIR/$name" 2>/dev/null; then
+            copied=$((copied + 1))
+        else
+            rm -f "$temporary_file"
+            failed=1
+        fi
+    done
+    for source_file in "$FALLBACK_DIR"/pstore-*; do
+        [ -s "$source_file" ] || continue
+        name=${source_file##*/}
+        temporary_file="$LOG_DIR/$name.tmp.$$"
+        if cp -f "$source_file" "$temporary_file" 2>/dev/null &&
+           mv -f "$temporary_file" "$LOG_DIR/$name" 2>/dev/null; then
+            copied=$((copied + 1))
+        else
+            rm -f "$temporary_file"
+            failed=1
+        fi
+    done
+    temporary_file="$LOG_DIR/last-update.tmp.$$"
+    {
+        date
+        echo "boot_id=$BOOT_ID"
+        echo "persisted_files=$copied"
+        echo "copy_failed=$failed"
+        cat /proc/uptime
+    } > "$temporary_file" && mv -f "$temporary_file" "$LOG_DIR/last-update"
+    sync
+    [ "$failed" -eq 0 ]
+}
+
+write_capture_manifest() {
+    local temporary_file="$FALLBACK_DIR/capture-manifest.txt.tmp"
+    local name source_file size hash_output hash
+    {
+        echo "Huawei Mate 50 recovery capture manifest"
+        echo "boot_id=$BOOT_ID"
+        echo "persistent_directory=$LOG_DIR"
+        echo "build=$(cat /cetus-recovery-init-diagnostics 2>/dev/null)"
+        date
+        echo "format=sha256sum-tab-name-size"
+        for name in $CAPTURE_FILES; do
+            source_file="$FALLBACK_DIR/$name"
+            if [ ! -f "$source_file" ]; then
+                printf 'missing\t%s\t0\t-\n' "$name"
+                continue
+            fi
+            size=$(wc -c < "$source_file" 2>/dev/null)
+            hash_output=$(sha256sum "$source_file" 2>/dev/null)
+            hash=${hash_output%% *}
+            [ -n "$hash" ] || hash=unavailable
+            printf 'present\t%s\t%s\t%s\n' "$name" "$size" "$hash"
+        done
+    } > "$temporary_file"
+    mv -f "$temporary_file" "$FALLBACK_DIR/capture-manifest.txt"
+}
+
+{
+    echo "Huawei Mate 50 TWRP recovery log collector"
+    echo "boot_id=$BOOT_ID"
+    echo "build=$(cat /cetus-recovery-init-diagnostics 2>/dev/null)"
+    echo "persistent_directory=$LOG_DIR"
+    date
+    uname -a
+    cat /proc/cmdline
+    echo "Boot config"
+    cat /proc/bootconfig 2>/dev/null
+    getprop
+} > "$FALLBACK_DIR/boot.txt" 2>&1
+if [ -r /sys/firmware/fdt ]; then
+    cp /sys/firmware/fdt "$FALLBACK_DIR/runtime-fdt.dtb"
+fi
+write_capture_manifest
+copy_fallback
+
+while true; do
+    if [ -r /dev/cetus-init-stages.log ]; then
+        tail -c 1048576 /dev/cetus-init-stages.log > "$FALLBACK_DIR/init-ramdisk.log.tmp"
+        mv -f "$FALLBACK_DIR/init-ramdisk.log.tmp" "$FALLBACK_DIR/init-ramdisk.log"
+    fi
+    dmesg 2>&1 | tail -c 1048576 > "$FALLBACK_DIR/dmesg.log.tmp"
+    mv -f "$FALLBACK_DIR/dmesg.log.tmp" "$FALLBACK_DIR/dmesg.log"
+    {
+        echo "Captured at"
+        date
+        echo "Uptime"
+        cat /proc/uptime
+        cat /proc/bus/input/devices
+        if command -v getevent >/dev/null 2>&1; then
+            getevent -lp
+        fi
+    } > "$FALLBACK_DIR/input-devices.log.tmp" 2>&1
+    mv -f "$FALLBACK_DIR/input-devices.log.tmp" "$FALLBACK_DIR/input-devices.log"
+    /system/bin/sh /system/bin/cetus-hardware-state > "$FALLBACK_DIR/hardware-readiness.log.tmp" 2>&1
+    mv -f "$FALLBACK_DIR/hardware-readiness.log.tmp" "$FALLBACK_DIR/hardware-readiness.log"
+    cat /proc/modules > "$FALLBACK_DIR/loaded-modules.log.tmp" 2>&1
+    mv -f "$FALLBACK_DIR/loaded-modules.log.tmp" "$FALLBACK_DIR/loaded-modules.log"
+    mount > "$FALLBACK_DIR/mounts.log.tmp" 2>&1
+    mv -f "$FALLBACK_DIR/mounts.log.tmp" "$FALLBACK_DIR/mounts.log"
+    {
+        echo "Cetus recovery hardware state"
+        date
+        echo "Uptime"
+        cat /proc/uptime
+        for property in ro.boot.dtb_idx ro.boot.dtbo_idx ro.boot.usbcontroller sys.usb.controller sys.usb.config sys.usb.state sys.usb.ffs.ready sys.cetus.usb.controller_ready sys.cetus.usb.udc_ready sys.cetus.usb.ready sys.cetus.usb.failure sys.cetus.modules.ready sys.cetus.adsp.requested sys.cetus.adsp.state init.svc.cetus-adsp-init init.svc.adbd init.svc.cetus-usb-init init.svc.cetus-aptouch odm.thp.service_enable odm.thp.dae_alive; do
+            echo "$property=$(getprop "$property")"
+        done
+        echo "Device tree model"
+        od -An -v -tx1 /proc/device-tree/model 2>/dev/null
+        echo
+        echo "Device tree compatible"
+        od -An -v -tx1 /proc/device-tree/compatible 2>/dev/null
+        echo
+        echo "Device tree node paths"
+        find /sys/firmware/devicetree/base -type d 2>&1
+        echo "Deferred driver probes"
+        cat /sys/kernel/debug/devices_deferred 2>&1
+        echo "All platform devices and driver bindings"
+        for node in /sys/bus/platform/devices/*; do
+            [ -e "$node" ] || continue
+            echo "${node##*/}"
+            if [ -L "$node/driver" ]; then
+                readlink "$node/driver"
+            else
+                echo "driver=unbound"
+            fi
+        done
+        echo "I2C devices and driver bindings"
+        for node in /sys/bus/i2c/devices/*; do
+            [ -e "$node" ] || continue
+            echo "${node##*/}"
+            if [ -L "$node/driver" ]; then
+                readlink "$node/driver"
+            else
+                echo "driver=unbound"
+            fi
+        done
+        echo "SPI devices and driver bindings"
+        for node in /sys/bus/spi/devices/*; do
+            [ -e "$node" ] || continue
+            echo "${node##*/}"
+            if [ -L "$node/driver" ]; then
+                readlink "$node/driver"
+            else
+                echo "driver=unbound"
+            fi
+        done
+        echo "Remote processors"
+        for processor in /sys/class/remoteproc/remoteproc*; do
+            [ -d "$processor" ] || continue
+            echo "$processor"
+            for attribute in name firmware state; do
+                if [ -r "$processor/$attribute" ]; then
+                    printf '%s=' "$attribute"
+                    cat "$processor/$attribute"
+                fi
+            done
+        done
+        echo "Active USB device controller"
+        cat /config/usb_gadget/g1/UDC 2>/dev/null
+        echo
+        echo "UDC entries"
+        ls -l /sys/class/udc 2>&1
+        echo "Input devices"
+        cat /proc/bus/input/devices
+        echo "Power supplies"
+        for supply in /sys/class/power_supply/*; do
+            [ -e "$supply" ] || continue
+            echo "${supply##*/}"
+            for attribute in type status capacity temp present; do
+                if [ -r "$supply/$attribute" ]; then
+                    printf '%s=' "$attribute"
+                    cat "$supply/$attribute"
+                fi
+            done
+        done
+        echo "Thermal zones"
+        for zone in /sys/class/thermal/thermal_zone*; do
+            [ -e "$zone" ] || continue
+            printf '%s ' "${zone##*/}"
+            if [ -r "$zone/type" ]; then cat "$zone/type"; fi
+            if [ -r "$zone/temp" ]; then cat "$zone/temp"; fi
+        done
+    } > "$FALLBACK_DIR/hardware-state.log.tmp" 2>&1
+    mv -f "$FALLBACK_DIR/hardware-state.log.tmp" "$FALLBACK_DIR/hardware-state.log"
+    if [ -f /tmp/recovery.log ]; then
+        tail -c 1048576 /tmp/recovery.log > "$FALLBACK_DIR/twrp-recovery.log.tmp"
+        mv -f "$FALLBACK_DIR/twrp-recovery.log.tmp" "$FALLBACK_DIR/twrp-recovery.log"
+    fi
+    if command -v timeout >/dev/null 2>&1 && command -v logcat >/dev/null 2>&1; then
+        timeout 3 logcat -b all -d -v threadtime -t 1000 2>&1 |
+            tail -c 524288 > "$FALLBACK_DIR/logcat.log.tmp"
+        mv -f "$FALLBACK_DIR/logcat.log.tmp" "$FALLBACK_DIR/logcat.log"
+    fi
+    for pstore_file in /sys/fs/pstore/*; do
+        if [ -f "$pstore_file" ]; then
+            tail -c 1048576 "$pstore_file" > "$FALLBACK_DIR/pstore-$(basename "$pstore_file")"
+        fi
+    done
+    {
+        date
+        echo "boot_id=$BOOT_ID"
+        echo "init.svc.adbd=$(getprop init.svc.adbd)"
+        echo "init.svc.recovery=$(getprop init.svc.recovery)"
+        echo "init.svc.cetus-module-load=$(getprop init.svc.cetus-module-load)"
+        df -k /log
+    } > "$FALLBACK_DIR/collector.log.tmp" 2>&1
+    mv -f "$FALLBACK_DIR/collector.log.tmp" "$FALLBACK_DIR/collector.log"
+    write_capture_manifest
+    copy_fallback
+    sleep 3
+done

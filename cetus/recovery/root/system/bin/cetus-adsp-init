@@ -1,0 +1,164 @@
+#!/system/bin/sh
+# Start the factory ADSP after its signed firmware partition has been mounted.
+set +e
+FALLBACK_DIR=/cetus-logs
+LOG_FILE=$FALLBACK_DIR/adsp-init.log
+BOOT_NODE=/sys/kernel/boot_adsp/boot
+FIRMWARE_DIR=/vendor/firmware_mnt/image
+FIRMWARE=$FIRMWARE_DIR/adsp.mdt
+mkdir -p "$FALLBACK_DIR"
+exec >> "$LOG_FILE" 2>&1
+
+echo "Cetus recovery ADSP initialization"
+date
+setprop sys.cetus.adsp.requested 0
+setprop sys.cetus.adsp.state waiting
+
+probe_snapshot() {
+    echo "ADSP platform dependencies"
+    for device in /sys/bus/platform/devices/soc:qcom,smp2p-adsp /sys/bus/platform/devices/3000000.remoteproc-adsp /sys/bus/platform/devices/soc:qcom,msm-adsp-loader; do
+        echo "device=$device"
+        if [ ! -d "$device" ]; then
+            echo "device_state=missing"
+            continue
+        fi
+        printf 'driver='
+        readlink "$device/driver" 2>/dev/null || echo unbound
+        for attribute in waiting_for_supplier modalias; do
+            printf '%s=' "$attribute"
+            if [ -r "$device/$attribute" ]; then cat "$device/$attribute"; else echo unavailable; fi
+        done
+        for link in "$device"/supplier:*; do
+            [ -L "$link" ] || continue
+            echo "supplier_link=${link##*/}"
+            for attribute in status sync_state_only; do
+                printf 'link_%s=' "$attribute"
+                if [ -r "$link/$attribute" ]; then cat "$link/$attribute"; else echo unavailable; fi
+            done
+            printf 'supplier='
+            readlink -f "$link/supplier" 2>/dev/null || echo unavailable
+            printf 'supplier_driver='
+            readlink "$link/supplier/driver" 2>/dev/null || echo unavailable
+        done
+    done
+}
+
+snapshot() {
+    echo "ADSP state at $(cat /proc/uptime)"
+    for processor in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$processor" ] || continue
+        echo "$processor"
+        for attribute in name firmware state; do
+            if [ -r "$processor/$attribute" ]; then
+                printf '%s=' "$attribute"
+                cat "$processor/$attribute"
+            fi
+        done
+    done
+    echo "Firmware loader configuration"
+    for attribute in /proc/sys/kernel/firmware_config/force_sysfs_fallback /proc/sys/kernel/firmware_config/ignore_sysfs_fallback /sys/module/firmware_class/parameters/path; do
+        printf '%s=' "$attribute"
+        if [ -r "$attribute" ]; then cat "$attribute"; else echo unavailable; fi
+        echo
+    done
+    probe_snapshot
+    echo "SMP2P module payload"
+    ls -l /lib/modules/smp2p.ko /vendor/lib/modules/smp2p.ko
+    echo "Deferred driver probes"
+    if [ -r /sys/kernel/debug/devices_deferred ]; then
+        cat /sys/kernel/debug/devices_deferred
+    else
+        echo "devices_deferred=unavailable"
+        if ! grep ' debugfs ' /proc/mounts; then
+            echo "debugfs_mount=absent"
+        fi
+    fi
+    echo "Power supplies"
+    ls -l /sys/class/power_supply 2>/dev/null
+}
+
+adsp_online() {
+    for processor in /sys/class/remoteproc/remoteproc*; do
+        [ -r "$processor/name" ] || continue
+        name=$(cat "$processor/name")
+        case "$name" in
+            *adsp*|*lpass*)
+                [ "$(cat "$processor/state" 2>/dev/null)" = running ] && return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+for module in smp2p qcom_ipcc smem qcom_q6v5_pas q6_pdr_dlkm q6_notifier_dlkm snd_event_dlkm gpr_dlkm spf_core_dlkm adsp_loader_dlkm dsm_audio; do
+    if [ -d "/sys/module/$module" ]; then
+        echo "module=$module present=1"
+    else
+        echo "module=$module present=0"
+    fi
+done
+
+attempt=0
+while [ "$attempt" -lt 45 ]; do
+    if [ -w "$BOOT_NODE" ] && [ -r "$FIRMWARE" ] &&
+       grep -q ' /vendor/firmware_mnt vfat ' /proc/mounts; then
+        break
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+done
+grep ' /vendor/firmware_mnt ' /proc/mounts
+ls -l "$BOOT_NODE" "$FIRMWARE"
+snapshot
+if ! [ -w "$BOOT_NODE" ] || ! [ -r "$FIRMWARE" ] ||
+   ! grep -q ' /vendor/firmware_mnt vfat ' /proc/mounts; then
+    echo "ADSP prerequisites unavailable after $attempt seconds"
+    setprop sys.cetus.adsp.state prerequisites-missing
+    sync
+    exit 0
+fi
+# The factory kernel exposes a writable custom firmware search directory.
+# Use the mounted signed firmware for direct loading and retain ueventd fallback.
+FIRMWARE_PATH_NODE=/sys/module/firmware_class/parameters/path
+if [ -w "$FIRMWARE_PATH_NODE" ]; then
+    printf '%s\n' "$FIRMWARE_DIR" > "$FIRMWARE_PATH_NODE"
+    echo "firmware_path_write_result=$?"
+else
+    echo "firmware_path_node=unavailable"
+fi
+snapshot
+if adsp_online; then
+    echo "ADSP already running"
+    setprop sys.cetus.adsp.state running
+    exit 0
+fi
+
+printf '1\n' > "$BOOT_NODE"
+result=$?
+echo "boot_request_result=$result"
+if [ "$result" -ne 0 ]; then
+    setprop sys.cetus.adsp.state request-failed
+    snapshot
+    sync
+    exit 0
+fi
+setprop sys.cetus.adsp.requested 1
+setprop sys.cetus.adsp.state requested
+# The factory sysfs write schedules asynchronous work. Observe remoteproc state.
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+    if adsp_online; then
+        echo "ADSP running after $attempt seconds"
+        setprop sys.cetus.adsp.state running
+        snapshot
+        sync
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+done
+echo "ADSP running state unconfirmed after $attempt seconds"
+setprop sys.cetus.adsp.state unconfirmed
+snapshot
+sync
+exit 0

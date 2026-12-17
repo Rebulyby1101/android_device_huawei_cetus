@@ -1,0 +1,32 @@
+#!/system/bin/sh
+# TWRP decides CPU-temperature visibility once during startup.
+# Give asynchronous factory hardware initialization time to register its nodes.
+set +e
+
+LOG_DIR=/cetus-logs
+LOG_FILE=$LOG_DIR/recovery-start.log
+STATE_FILE=$LOG_DIR/recovery-start-state.log
+mkdir -p "$LOG_DIR"
+exec >> "$LOG_FILE" 2>&1
+
+echo "Cetus recovery hardware startup wait"
+date
+attempt=0
+ready=0
+while [ "$attempt" -lt 45 ]; do
+    /system/bin/sh /system/bin/cetus-hardware-state > "$STATE_FILE.tmp" 2>&1
+    mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+    ready=1
+    for check in TOUCH_EVENT_READY POWER_KEY_READY BATTERY_READY CPU_TEMP_READY; do
+        grep -q "^$check=1$" "$STATE_FILE" || ready=0
+    done
+    printf 'attempt=%s ready=%s uptime=' "$attempt" "$ready"
+    cat /proc/uptime
+    [ "$ready" = 1 ] && break
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 45 ] && sleep 2
+done
+printf 'hardware_start_ready=%s attempts=%s\n' "$ready" "$attempt"
+cat "$STATE_FILE"
+echo "Starting TWRP"
+exec /system/bin/recovery "$@"

@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+on init
+    setprop keymaster_ver 4.1
+    mkdir /vendor/firmware_mnt 0755 root root
+    mkdir /mnt/vendor 0755 root root
+    mkdir /mnt/vendor/persist 0771 system system
+    symlink /mnt/vendor/persist /persist
+
+on fs
+    wait /dev/block/bootdevice/by-name/modem
+    mount vfat /dev/block/bootdevice/by-name/modem /vendor/firmware_mnt ro shortname=lower uid=1000 gid=1000 dmask=227 fmask=337
+    wait /dev/block/bootdevice/by-name/persist
+    mount ext4 /dev/block/bootdevice/by-name/persist /mnt/vendor/persist noatime nosuid nodev
+
+on property:ro.crypto.state=encrypted && property:ro.crypto.type=file
+    install_keyring
+
+on property:ro.crypto.state=encrypted && property:ro.crypto.type=file && property:hwservicemanager.ready=true
+    start cetus-qseecomd
+
+on property:vendor.sys.listeners.registered=true && property:hwservicemanager.ready=true
+    start cetus-keymaster
+    start cetus-gatekeeper
+
+on property:vendor.sys.listeners.registered=true && property:init.svc.servicemanager=running
+    start cetus-keymint
+
+on property:twrp.all.users.decrypted=true
+    stop cetus-gatekeeper
+    stop cetus-keymaster
+    stop cetus-keymint
+    stop cetus-qseecomd
+
+service cetus-qseecomd /cetus/crypto/bin/linker64 /cetus/crypto/bin/qseecomd
+    class default
+    user root
+    group root system drmrpc
+    socket notify-topology stream 660 system drmrpc
+    setenv LD_LIBRARY_PATH /cetus/crypto/lib64:/vendor/lib64/hw
+    seclabel u:r:recovery:s0
+    disabled
+
+service cetus-keymaster /cetus/crypto/bin/linker64 /cetus/crypto/bin/android.hardware.keymaster@4.1-service-qti
+    class default
+    user system
+    group system drmrpc
+    setenv LD_LIBRARY_PATH /cetus/crypto/lib64:/vendor/lib64/hw
+    seclabel u:r:recovery:s0
+    disabled
+
+service cetus-keymint /cetus/crypto/bin/linker64 /cetus/crypto/bin/android.hardware.security.keymint-service-qti
+    class default
+    user system
+    group system drmrpc
+    setenv LD_LIBRARY_PATH /cetus/crypto/lib64:/vendor/lib64/hw
+    seclabel u:r:recovery:s0
+    disabled
+
+service cetus-gatekeeper /cetus/crypto/bin/linker64 /cetus/crypto/bin/android.hardware.gatekeeper@1.0-service-qti
+    class default
+    user system
+    group system
+    setenv LD_LIBRARY_PATH /cetus/crypto/lib64:/vendor/lib64/hw
+    seclabel u:r:recovery:s0
+    disabled

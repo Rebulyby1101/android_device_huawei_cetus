@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+dir.cetus_crypto = /cetus/crypto/bin
+dir.cetus_crypto = /vendor/lib64/hw
+dir.cetus_touch = /cetus/bin
+dir.recovery = /system/bin
+
+[cetus_crypto]
+namespace.default.isolated = true
+namespace.default.search.paths = /cetus/crypto/lib64:/vendor/lib64/hw
+namespace.default.permitted.paths = /cetus/crypto:/vendor/lib64/hw
+
+[cetus_touch]
+namespace.default.isolated = true
+namespace.default.search.paths = /cetus/lib64:/vendor/lib64
+namespace.default.permitted.paths = /cetus:/vendor/lib64
+
+[recovery]
+namespace.default.isolated = false
+namespace.default.search.paths = /system/${LIB}
+namespace.default.asan.search.paths = /data/asan/system/${LIB}
+namespace.default.asan.search.paths += /system/${LIB}

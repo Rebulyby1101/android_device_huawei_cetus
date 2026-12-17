@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+import /init.recovery.cetus.crypto.rc
+
+on early-init
+    # Start persistent capture before the module loader can stall.
+    start cetus-log-capture
+    # Match the factory firmware loader before modules request firmware.
+    write /proc/sys/kernel/firmware_config/force_sysfs_fallback 1
+    # The touch, power-key, battery, thermal and USB drivers must be present
+    # before recovery starts probing hardware.
+    start cetus-module-load
+
+on init
+    # Wait for the factory module set before recovery probes hardware.
+    wait_for_prop sys.cetus.modules.ready 1
+    wait /dev/block/platform/soc/${ro.boot.bootdevice}
+    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
+    setprop ro.hardware qcom
+    mkdir /log 0755 root root
+    mkdir /cetus-logs 0755 root root
+    mkdir /vendor 0755 root root
+    mkdir /odm 0755 root root
+    mkdir /hw_product 0755 root root
+    mkdir /cust 0755 root root
+    mkdir /vendor_dlkm 0755 root root
+    mkdir /metadata 0700 root root
+
+on fs
+    wait /dev/block/bootdevice/by-name/log
+    mount ext4 /dev/block/bootdevice/by-name/log /log
+    mkdir /log/recovery 0755 root root
+    mkdir /log/twrp 0755 root root
+
+on post-fs
+    # Firmware mounts from the fs stage must be available for the ADSP loader.
+    start cetus-adsp-init
+
+on boot
+    write /sys/class/backlight/panel0-backlight/brightness 5000
+
+on property:sys.cetus.modules.ready=1
+    chmod 0660 /sys/class/hw_power/interface/iin_thermal_all
+    chown system system /sys/class/hw_power/interface/iin_thermal_all
+    write /sys/class/hw_power/interface/iin_thermal_all "thermal dcp 900"
+    write /sys/class/hw_power/interface/iin_thermal_all "thermal lvc 1500"
+    write /sys/class/hw_power/interface/iin_thermal_all "thermal sc 2000"
+    chmod 0660 /sys/class/hw_power/charger/charge_data/iin_thermal
+    chown system system /sys/class/hw_power/charger/charge_data/iin_thermal
+    chmod 0660 /sys/devices/system/cpu/cpu7/core_ctl/max_cpus
+    chown system system /sys/devices/system/cpu/cpu7/core_ctl/max_cpus
+    write /sys/devices/system/cpu/cpu7/core_ctl/max_cpus 0
+    # The factory THP daemon uses a 10 MiB watchdog limit in upgrade mode.
+    # Its isolated recovery runtime exceeds that limit during initialization.
+    setprop odm.thp.unlimited_memory true
+    setprop odm.thp.service_enable 1
+    start cetus-aptouch
+
+on boot
+    # The service consumes a one-time request placed on the log partition.
+    start cetus-debug-reboot
+
+# This file is imported after the standard recovery service declaration.
+# Keep its socket and SELinux domain while waiting for asynchronous hardware.
+service recovery /system/bin/sh /system/bin/cetus-recovery-start
+    override
+    socket recovery stream 422 system system
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg
+
+service cetus-module-load /system/bin/sh /system/bin/cetus-module-load
+    class core
+    user root
+    group root log
+    oneshot
+    disabled
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg
+
+service cetus-adsp-init /system/bin/sh /system/bin/cetus-adsp-init
+    class core
+    user root
+    group root log
+    oneshot
+    disabled
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg
+
+service cetus-aptouch /system/bin/sh /system/bin/cetus-aptouch
+    class default
+    user root
+    # vendor_dsm is 5502 in the factory vendor policy. The numeric group
+    # keeps the service usable when vendor/etc/group is absent in recovery.
+    group root system shell log wakelock 5502
+    setenv LD_LIBRARY_PATH /cetus/lib64:/vendor/lib64
+    seclabel u:r:recovery:s0
+    disabled
+    stdio_to_kmsg
+
+service cetus-debug-reboot /system/bin/sh /system/bin/cetus-debug-reboot
+    class core
+    user root
+    group root
+    oneshot
+    disabled
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg
+
+service cetus-log-capture /system/bin/sh /system/bin/cetus-log-capture
+    class core
+    user root
+    group root log
+    seclabel u:r:recovery:s0
+    disabled
+    stdio_to_kmsg

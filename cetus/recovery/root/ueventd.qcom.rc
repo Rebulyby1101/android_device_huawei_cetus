@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+/dev/thp*                         0660 root system
+/dev/input/event*                 0660 root input
+/dev/input/*                      0660 root input
+/dev/v4l-touch*                   0660 root input
+/dev/uinput                       0660 uhid uhid
+/dev/graphics/*                   0660 root graphics
+/dev/dri/*                        0660 root graphics
+/dev/ion                          0660 root system
+/dev/dma_heap/*                   0660 root system
+/dev/qg                            0660 system system
+/dev/qg_battery                    0660 system system
+/dev/battery_data                  0660 system system
+/sys/class/backlight/panel0-backlight brightness 0660 root system
+/dev/qseecom                      0660 system drmrpc
+/dev/spcom                        0660 system system
+/dev/spss_utils                   0660 system system
+
+/sys/devices/virtual/input/input* poll 0660 input system
+/sys/devices/virtual/input/input* pollrate_ms 0660 input system
+
+/sys/devices/soc/78b7000.i2c/i2c-3/3-0020/input/input* secure_touch 0440 system drmrpc
+/sys/devices/soc/78b7000.i2c/i2c-3/3-0020/input/input* secure_touch_enable 0660 system drmrpc
+/sys/devices/soc/78b7000.i2c/i2c-3/3-0038/input/input* secure_touch 0440 system drmrpc
+/sys/devices/soc/78b7000.i2c/i2c-3/3-0038/input/input* secure_touch_enable 0660 system drmrpc
+/sys/devices/soc/78b7000.i2c/i2c-3/3-004b/input/input* secure_touch 0440 system drmrpc
+/sys/devices/soc/78b7000.i2c/i2c-3/3-004b/input/input* secure_touch_enable 0660 system drmrpc
+/sys/devices/c179000.i2c/i2c-5/5-0020/input/input* secure_touch 0440 system drmrpc
+/sys/devices/c179000.i2c/i2c-5/5-0020/input/input* secure_touch_enable 0660 system drmrpc
+/sys/devices/platform/soc/a98000.i2c/i2c-2/2-0020/input/input* secure_touch 0440 system drmrpc
+/sys/devices/platform/soc/a98000.i2c/i2c-2/2-0020/input/input* secure_touch_enable 0660 system drmrpc
+/sys/devices/platform/soc/a84000.i2c/i2c-2/2-0020/input/input* secure_touch 0440 system drmrpc
+/sys/devices/platform/soc/a84000.i2c/i2c-2/2-0020/input/input* secure_touch_enable 0660 system drmrpc

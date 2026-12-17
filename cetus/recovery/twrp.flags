@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# TWRP-specific partition flags. Mount details are also supplied to libfstab.
+/system_root      ext4        /dev/block/mapper/system                             flags=logical;display="System";backup=1
+/vendor           erofs       /dev/block/mapper/vendor                             flags=logical;display="Vendor";backup=1;wipeingui=0
+/odm              erofs       /dev/block/mapper/odm                                flags=logical;display="ODM";backup=1;wipeingui=0
+/hw_product       erofs       /dev/block/mapper/hw_product                         flags=logical;display="Huawei product";backup=1;wipeingui=0
+/cust             erofs       /dev/block/mapper/cust                               flags=logical;display="Cust";backup=1;wipeingui=0
+/vendor_dlkm      ext4       /dev/block/bootdevice/by-name/vendor_dlkm            flags=display="Vendor modules";backup=1;wipeingui=0
+/vendor/firmware_mnt vfat      /dev/block/bootdevice/by-name/modem                 flags=display="Firmware";backup=0;wipeingui=0;mounttodecrypt;fsflags=ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337
+/mnt/vendor/persist ext4      /dev/block/bootdevice/by-name/persist               flags=display="Persist";backup=1;wipeingui=0;mounttodecrypt;fsflags=noatime,nosuid,nodev
+/metadata         ext4        /dev/block/bootdevice/by-name/metadata               flags=display="Metadata";backup=1
+/log              ext4        /dev/block/bootdevice/by-name/log                    flags=display="Recovery logs";backup=1;wipeingui=0
+/data             f2fs        /dev/block/bootdevice/by-name/userdata               flags=display="Data";fsflags=noatime,nosuid,nodev,discard,inline_data,inline_xattr,inlinecrypt;fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0
+/cache            ext4        /dev/block/bootdevice/by-name/cache                  flags=display="Cache";backup=1
+/boot             emmc        /dev/block/bootdevice/by-name/boot                   flags=display="Boot kernel";backup=1
+/ramdisk          emmc        /dev/block/bootdevice/by-name/ramdisk                flags=display="Android ramdisk";backup=1
+/vendor_boot      emmc        /dev/block/bootdevice/by-name/vendor_boot            flags=display="Vendor boot";backup=1
+/dtbo             emmc        /dev/block/bootdevice/by-name/dtbo                   flags=display="DTBO";backup=1
+/recovery         emmc        /dev/block/bootdevice/by-name/recovery               flags=display="Recovery kernel";backup=1
+/recovery_ramdisk emmc        /dev/block/bootdevice/by-name/recovery_ramdisk       flags=display="Recovery ramdisk";backup=1
+/recovery_vendor  emmc        /dev/block/bootdevice/by-name/recovery_vendor        flags=display="Recovery vendor";backup=1
+/super            emmc        /dev/block/bootdevice/by-name/super                  flags=display="Super";backup=1;wipeingui=0
+/misc             emmc        /dev/block/bootdevice/by-name/misc                   flags=display="Boot control";backup=0;wipeingui=0

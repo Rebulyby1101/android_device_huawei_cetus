@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# CET-AL00 4.0.0.128 vendor contexts retain these system_ext-owned labels.
+# Match the stock CIL semantic attributes for /data/vendor/hvs and /data/vendor/log.
+type hvs, file_type, data_file_type;
+type vendor_logcat_data_file, file_type, data_file_type;
+
+# Stock vendor_hwservice_contexts labels vendor.qti.hardware.radio.atcmdfwd::IAtCmdFwd.
+type vendor_hal_atfwd_hwservice, hwservice_manager_type, coredomain_hwservice, protected_hwservice;

@@ -1,0 +1,269 @@
+#!/system/bin/sh
+# Bind recovery ADB only after a real physical UDC has registered.
+# Recovery init handles sys.usb.config=adb. udc_ready is final readiness.
+set +e
+
+LOG_DIR=/cetus-logs
+LOG_FILE=$LOG_DIR/usb-init.log
+UDC_ROOT=/sys/class/udc
+UDC_PATH=/config/usb_gadget/g1/UDC
+FUNCTION_LINK=/config/usb_gadget/g1/configs/b.1/f1
+ADB_FUNCTION=/config/usb_gadget/g1/functions/ffs.adb
+
+mkdir -p "$LOG_DIR"
+: > "$LOG_FILE"
+boot_controller=$(getprop ro.boot.usbcontroller)
+expected_controller=$boot_controller
+if [ -z "$expected_controller" ]; then
+    expected_controller=a600000.dwc3
+fi
+controller=
+result=starting
+attempt=0
+
+# Clear device readiness markers until this service selects a physical UDC.
+setprop sys.cetus.usb.controller_ready 0
+setprop sys.cetus.usb.udc_ready 0
+setprop sys.cetus.usb.ready 0
+setprop sys.cetus.usb.failure 0
+
+list_udcs() {
+    for node in "$UDC_ROOT"/*; do
+        [ -d "$node" ] || continue
+        basename "$node"
+    done
+}
+
+is_real_udc() {
+    case "$1" in
+        ""|dummy_udc.*|dummy_udc)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+udc_driver_bound() {
+    udc_node="$UDC_ROOT/$1"
+    [ -e "$udc_node/device/driver" ] && return 0
+    [ -e "$udc_node/driver" ] && return 0
+    return 1
+}
+
+select_udc() {
+    if [ -d "$UDC_ROOT/$expected_controller" ] && \
+       is_real_udc "$expected_controller" && \
+       udc_driver_bound "$expected_controller"; then
+        controller=$expected_controller
+        return 0
+    fi
+
+    candidate=
+    candidate_count=0
+    for udc in $(list_udcs); do
+        if is_real_udc "$udc" && udc_driver_bound "$udc"; then
+            candidate=$udc
+            candidate_count=$((candidate_count + 1))
+        fi
+    done
+    if [ "$candidate_count" -eq 1 ]; then
+        controller=$candidate
+        return 0
+    fi
+    return 1
+}
+
+functionfs_mounted() {
+    grep -q ' /dev/usb-ffs/adb functionfs ' /proc/mounts && \
+    grep -q ' /dev/usb-ffs/fastboot functionfs ' /proc/mounts
+}
+
+adb_function_linked() {
+    [ -L "$FUNCTION_LINK" ] && [ -e "$FUNCTION_LINK" ] &&
+        [ "$(readlink -f "$FUNCTION_LINK" 2>/dev/null)" = "$ADB_FUNCTION" ]
+}
+
+write_udc_driver_checks() {
+    for udc in $(list_udcs); do
+        udc_node="$UDC_ROOT/$udc"
+        if [ -e "$udc_node/device/driver" ]; then
+            echo "udc_driver=$udc $(readlink "$udc_node/device/driver")"
+        elif [ -e "$udc_node/driver" ]; then
+            echo "udc_driver=$udc $(readlink "$udc_node/driver")"
+        else
+            echo "udc_driver=$udc unbound"
+        fi
+    done
+    if [ -n "$controller" ]; then
+        if udc_driver_bound "$controller"; then
+            echo "selected_driver_bound=1"
+        else
+            echo "selected_driver_bound=0"
+        fi
+    fi
+}
+
+write_log() {
+    log_tmp="$LOG_FILE.tmp.$$"
+    if [ -f "$LOG_FILE" ]; then
+        cp -f "$LOG_FILE" "$log_tmp" || return 1
+    else
+        : > "$log_tmp"
+    fi
+    {
+        echo "Cetus USB initializer"
+        date
+        echo "result=$result"
+        echo "attempts=$attempt"
+        echo "ro.boot.usbcontroller=$boot_controller"
+        echo "expected_controller=$expected_controller"
+        echo "selected_controller=$controller"
+        echo "sys.usb.controller=$(getprop sys.usb.controller)"
+        echo "sys.cetus.usb.controller_ready=$(getprop sys.cetus.usb.controller_ready)"
+        echo "sys.cetus.usb.configfs_ready=$(getprop sys.cetus.usb.configfs_ready)"
+        echo "functionfs_mounted=$(functionfs_mounted && echo 1 || echo 0)"
+        echo "sys.usb.config=$(getprop sys.usb.config)"
+        echo "sys.usb.state=$(getprop sys.usb.state)"
+        echo "sys.usb.ffs.ready=$(getprop sys.usb.ffs.ready)"
+        echo "sys.cetus.usb.udc_ready=$(getprop sys.cetus.usb.udc_ready)"
+        echo "configfs_udc=$(cat "$UDC_PATH" 2>/dev/null)"
+        echo "adb_function_link=$(readlink "$FUNCTION_LINK" 2>/dev/null)"
+        echo "UDC entries:"
+        list_udcs
+        echo "UDC driver checks:"
+        write_udc_driver_checks
+        echo "USB module entries:"
+        grep -E 'dwc3|usb|eusb|qmp' /proc/modules
+        echo "USB-related kernel messages"
+        dmesg 2>/dev/null | grep -Ei 'dwc3|usb|phy|udc|role' | tail -n 120
+        echo "USB gadget paths:"
+        for path in /config/usb_gadget/g1 /config/usb_gadget/g1/configs/b.1 \
+                    "$ADB_FUNCTION" "$FUNCTION_LINK"; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+                ls -ld "$path"
+            fi
+        done
+        echo "USB platform device bindings"
+        for node in /sys/bus/platform/devices/*dwc3* /sys/bus/platform/devices/*usb*; do
+            [ -e "$node" ] || continue
+            echo "${node##*/}"
+            if [ -L "$node/driver" ]; then
+                readlink "$node/driver"
+            else
+                echo "driver=unbound"
+            fi
+        done
+    } >> "$log_tmp" 2>&1
+    mv -f "$log_tmp" "$LOG_FILE" || return 1
+
+    if grep -q ' /log ext4 ' /proc/mounts; then
+        persistent_tmp="/log/recovery/usb-init.log.tmp.$$"
+        if cp -f "$LOG_FILE" "$persistent_tmp" 2>/dev/null; then
+            mv -f "$persistent_tmp" /log/recovery/usb-init.log 2>/dev/null
+        else
+            rm -f "$persistent_tmp"
+        fi
+    fi
+}
+
+write_log
+while [ "$attempt" -lt 60 ]; do
+    if select_udc; then
+        break
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+done
+
+if [ -z "$controller" ]; then
+    result="no physical UDC with a bound driver appeared; refusing dummy UDC"
+    setprop sys.cetus.usb.failure "$result"
+    write_log
+    exit 1
+fi
+
+setprop sys.usb.controller "$controller"
+setprop sys.cetus.usb.udc "$controller"
+
+# USB modules and the bound physical UDC are ready. Create ConfigFS and mount
+# FunctionFS only now so early recovery init cannot race the gadget drivers.
+setprop sys.usb.configfs 1
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+    configfs_ready=$(getprop sys.cetus.usb.configfs_ready)
+    if [ "$configfs_ready" = "1" ] && \
+       [ -d /config/usb_gadget/g1/functions/ffs.adb ] && \
+       functionfs_mounted; then
+        break
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+done
+
+configfs_ready=$(getprop sys.cetus.usb.configfs_ready)
+if [ "$configfs_ready" != "1" ] || \
+   [ ! -d /config/usb_gadget/g1/functions/ffs.adb ] || ! functionfs_mounted; then
+    result="ConfigFS or FunctionFS did not initialize after the physical UDC became ready"
+    setprop sys.cetus.usb.failure "$result"
+    write_log
+    exit 1
+fi
+
+# Tear down any stale ConfigFS gadget only after a physical controller is known.
+setprop sys.usb.config none
+attempt=0
+while [ "$attempt" -lt 15 ]; do
+    state=$(getprop sys.usb.state)
+    active_udc=$(cat "$UDC_PATH" 2>/dev/null)
+    ffs_ready=$(getprop sys.usb.ffs.ready)
+    if [ "$state" = "none" ] && [ -z "$active_udc" ] && \
+       [ "$ffs_ready" = "0" ] && [ ! -e "$FUNCTION_LINK" ] && [ ! -L "$FUNCTION_LINK" ]; then
+        break
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+done
+
+state=$(getprop sys.usb.state)
+active_udc=$(cat "$UDC_PATH" 2>/dev/null)
+ffs_ready=$(getprop sys.usb.ffs.ready)
+if [ "$state" != "none" ] || [ -n "$active_udc" ] || \
+   [ "$ffs_ready" != "0" ] || [ -e "$FUNCTION_LINK" ] || [ -L "$FUNCTION_LINK" ]; then
+    result="ConfigFS none teardown did not settle before requesting adb"
+    setprop sys.cetus.usb.failure "$result"
+    write_log
+    exit 1
+fi
+
+# Start recovery init USB actions after the physical controller and none teardown are ready.
+setprop sys.cetus.usb.controller_ready 1
+setprop sys.usb.config adb
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+    active_udc=$(cat "$UDC_PATH" 2>/dev/null)
+    state=$(getprop sys.usb.state)
+    ffs_ready=$(getprop sys.usb.ffs.ready)
+    if [ "$active_udc" = "$controller" ] && \
+       [ "$ffs_ready" = "1" ] && [ "$state" = "adb" ] && \
+       adb_function_linked; then
+        break
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+done
+
+active_udc=$(cat "$UDC_PATH" 2>/dev/null)
+state=$(getprop sys.usb.state)
+ffs_ready=$(getprop sys.usb.ffs.ready)
+if [ "$active_udc" = "$controller" ] && [ "$ffs_ready" = "1" ] && \
+   [ "$state" = "adb" ] && udc_driver_bound "$controller" && adb_function_linked; then
+    result="ADB bound to physical UDC $controller"
+    setprop sys.cetus.usb.udc_ready 1
+    setprop sys.cetus.usb.ready 1
+    setprop sys.cetus.usb.failure 0
+else
+    result="physical UDC found but ADB did not settle"
+    setprop sys.cetus.usb.failure "$result"
+fi
+write_log
+[ "$result" = "ADB bound to physical UDC $controller" ]

@@ -1,0 +1,30 @@
+#!/system/bin/sh
+# Consume the host's request for a single unattended recovery test.
+REQUEST=/log/recovery/cetus-test-bootloader-fallback
+LOG_DIR=/cetus-logs
+[ -f "$REQUEST" ] || exit 0
+mkdir -p "$LOG_DIR"
+mv "$REQUEST" "$LOG_DIR/test-bootloader-fallback.request" || exit 1
+LOG_FILE=$LOG_DIR/debug-reboot.log
+{
+    echo "Unattended recovery test started"
+    date
+    cat /proc/uptime
+} >> "$LOG_FILE" 2>&1
+elapsed=0
+while [ "$elapsed" -lt 300 ]; do
+    if [ "$(getprop sys.cetus.test.host_connected)" = 1 ]; then
+        echo "Host confirmed TWRP ADB" >> "$LOG_FILE"
+        exit 0
+    fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+done
+{
+    echo "TWRP ADB confirmation timed out, returning to bootloader"
+    date
+    cat /proc/uptime
+} >> "$LOG_FILE" 2>&1
+cp -f "$LOG_FILE" /log/recovery/debug-reboot.log
+sync
+reboot bootloader
