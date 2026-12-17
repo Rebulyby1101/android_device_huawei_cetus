@@ -14,7 +14,7 @@ Bring-up is experimental. The device currently uses its factory Android 12 vendo
 - `recovery/` and `twrp_cetus.mk` contain device-specific recovery configuration and init scripts.
 - `sepolicy/` and `system.prop` contain device policy and system properties.
 
-The matching proprietary files are maintained separately in the private `android_vendor_huawei_cetus` repository. The Huawei kernel source archive and local kernel build metadata are maintained outside this device-tree repository. This repository does not contain a complete kernel source tree.
+The matching proprietary files are maintained separately in the private `android_vendor_huawei_cetus` repository. Kernel build metadata and scripts are maintained separately in `android_kernel_huawei_cetus`. That repository stages the matching Huawei kernel source archive and supports plain and BakaSU builds. The product `systemimage` build does not compile or validate those kernels.
 
 ## Build
 
