@@ -1,0 +1,47 @@
+diff --git a/private/security_classes b/private/security_classes
+--- a/private/security_classes
++++ b/private/security_classes
+@@ -176,3 +176,8 @@
+ 
+ # Permissions for VMs to access SMC services
+ class tee_service            		# userspace
++
++# Huawei's Android 12 kernel exposes HarmonyOS parameter services.
++ifelse(target_huawei_cetus, `true', `
++class parameter_service
++')
+diff --git a/private/access_vectors b/private/access_vectors
+--- a/private/access_vectors
++++ b/private/access_vectors
+@@ -141,6 +141,7 @@
+ 	perfmon
+ 	checkpoint_restore
+ 	bpf
++ifelse(target_huawei_cetus, `true', `	perf_event')
+ }
+ 
+ #
+@@ -829,3 +830,10 @@
+ {
+ 	use
+ }
++
++ifelse(target_huawei_cetus, `true', `
++class parameter_service
++{
++	set
++}
++')
+diff --git a/private/genfs_contexts b/private/genfs_contexts
+--- a/private/genfs_contexts
++++ b/private/genfs_contexts
+@@ -346,7 +346,8 @@
+ genfscon exfat / u:object_r:exfat:s0
+ genfscon debugfs / u:object_r:debugfs:s0
+ genfscon fuse / u:object_r:fuse:s0
+-genfscon fuseblk / u:object_r:fuseblk:s0
++# The factory vendor policy labels fuseblk as vfat.
++ifelse(target_huawei_cetus, `true', `', `genfscon fuseblk / u:object_r:fuseblk:s0')
+ genfscon configfs / u:object_r:configfs:s0
+ genfscon sdcardfs / u:object_r:sdcardfs:s0
+ genfscon esdfs / u:object_r:sdcardfs:s0

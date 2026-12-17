@@ -1,0 +1,225 @@
+--- a/contents/include/linkerconfig/common.h
++++ b/contents/include/linkerconfig/common.h
+@@ -31,6 +31,14 @@
+   Product,
+ };
+ 
++// Huawei VNDK extensions captured from CET-AL00 vendor API 31.
++inline constexpr char kHuaweiCetusVndkLibraries[] =
++    "android.hardware.biometrics.fingerprint@2.1.so:libc_secshared.so:"
++    "libhilog.so:libhitrace.so:libhwlog.so:"
++    "vendor.huawei.hardware.graphics.common@1.0.so";
++
++bool IsHuaweiCetusVendorCompatibilityEnabled();
++
+ // Adds links from all namespaces in the given section to the namespace for
+ // /system/${LIB} for standard libraries like Bionic (libc.so, libm.so,
+ // libdl.so) and applicable libclang_rt.*.
+--- a/contents/common/system_links.cc
++++ b/contents/common/system_links.cc
+@@ -41,6 +41,11 @@
+ using android::linkerconfig::modules::Namespace;
+ using android::linkerconfig::modules::Section;
+ 
++bool IsHuaweiCetusVendorCompatibilityEnabled() {
++  return Var("ro.product.system.device", "") == "cetus" &&
++         Var("VENDOR_VNDK_VERSION", "") == "31";
++}
++
+ void AddStandardSystemLinks(const Context& ctx, Section* section) {
+   const bool debuggable = android::base::GetBoolProperty("ro.debuggable", false);
+   const std::string system_ns_name = ctx.GetSystemNamespaceName();
+--- a/contents/namespace/system.cc
++++ b/contents/namespace/system.cc
+@@ -28,6 +28,12 @@
+ namespace contents {
+ Namespace BuildSystemNamespace([[maybe_unused]] const Context& ctx) {
+   Namespace ns("system", /*is_isolated=*/false, /*is_visible=*/false);
++  if (ctx.IsVendorSection() && IsHuaweiCetusVendorCompatibilityEnabled()) {
++    const std::string compat_root = Var("SYSTEM_EXT") + "/${LIB}/cetus";
++    ns.AddSearchPath(compat_root + "/system");
++    ns.AddSearchPath(compat_root + "/system_ext");
++    ns.AddSearchPath(compat_root + "/i18n");
++  }
+   ns.AddSearchPath("/system/${LIB}");
+   ns.AddSearchPath(Var("SYSTEM_EXT") + "/${LIB}");
+ 
+--- a/contents/namespace/vndk.cc
++++ b/contents/namespace/vndk.cc
+@@ -16,6 +16,7 @@
+ 
+ // This namespace is exclusively for vndk-sp libs.
+ 
++#include "linkerconfig/common.h"
+ #include "linkerconfig/environment.h"
+ 
+ #include <android-base/strings.h>
+@@ -78,6 +79,11 @@
+     }
+   }
+ 
++  if (vndk_user == VndkUserPartition::Vendor &&
++      IsHuaweiCetusVendorCompatibilityEnabled()) {
++    ns.AddSearchPath(Var("SYSTEM_EXT") + "/${LIB}/cetus/vndk");
++  }
++
+   // 2. VNDK APEX
+   ns.AddSearchPath("/apex/com.android.vndk.v" + vndk_version + "/${LIB}");
+ 
+--- a/contents/namespace/vendordefault.cc
++++ b/contents/namespace/vendordefault.cc
+@@ -57,6 +57,9 @@
+         .AddSharedLib(Var("SANITIZER_DEFAULT_VENDOR"));
+     ns.GetLink("vndk").AddSharedLib({Var("VNDK_SAMEPROCESS_LIBRARIES_VENDOR"),
+                                      Var("VNDK_CORE_LIBRARIES_VENDOR")});
++    if (IsHuaweiCetusVendorCompatibilityEnabled()) {
++      ns.GetLink("vndk").AddSharedLib(kHuaweiCetusVndkLibraries);
++    }
+     if (android::linkerconfig::modules::IsVndkInSystemNamespace()) {
+       ns.GetLink("vndk_in_system")
+           .AddSharedLib(Var("VNDK_USING_CORE_VARIANT_LIBRARIES"));
+--- a/contents/namespace/sphal.cc
++++ b/contents/namespace/sphal.cc
+@@ -26,6 +26,7 @@
+ 
+ #include "linkerconfig/namespacebuilder.h"
+ 
++#include "linkerconfig/common.h"
+ #include "linkerconfig/environment.h"
+ 
+ #include <android-base/strings.h>
+@@ -77,6 +78,11 @@
+     }
+   }
+ 
++  if (IsHuaweiCetusVendorCompatibilityEnabled()) {
++    ns.GetLink("vndk").AddSharedLib(
++        "vendor.huawei.hardware.graphics.common@1.0.so");
++  }
++
+   // The sphal namespace provides the vendor libraries from e.g. /vendor/lib64.
+   // Hence it should inherit the same provide/require constraints from the
+   // vendor partition. Otherwise, a library in this namespace can't depend on
+--- a/contents/section/sectionbuilder.cc
++++ b/contents/section/sectionbuilder.cc
+@@ -70,12 +70,17 @@
+   std::vector<LibProvider> provider;
+   std::string partition_suffix =
+       partition == VndkUserPartition::Vendor ? "VENDOR" : "PRODUCT";
++  std::vector<std::string> vndk_libraries = {
++      Var("VNDK_SAMEPROCESS_LIBRARIES_" + partition_suffix),
++      Var("VNDK_CORE_LIBRARIES_" + partition_suffix)};
++  if (partition == VndkUserPartition::Vendor &&
++      IsHuaweiCetusVendorCompatibilityEnabled()) {
++    vndk_libraries.emplace_back(kHuaweiCetusVndkLibraries);
++  }
+   provider.push_back(LibProvider{
+       "vndk",
+       std::bind(BuildVndkNamespace, ctx, partition),
+-      SharedLibs{
+-          std::vector{Var("VNDK_SAMEPROCESS_LIBRARIES_" + partition_suffix),
+-                      Var("VNDK_CORE_LIBRARIES_" + partition_suffix)}},
++      SharedLibs{std::move(vndk_libraries)},
+   });
+   if (modules::IsVndkInSystemNamespace()) {
+     provider.push_back(LibProvider{
+--- /dev/null
++++ b/contents/tests/configuration/huawei_cetus_test.cc
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include "linkerconfig/common.h"
++#include "linkerconfig/context.h"
++#include "linkerconfig/namespacebuilder.h"
++#include "mockenv.h"
++
++using namespace android::linkerconfig::contents;
++using namespace android::linkerconfig::modules;
++using ::testing::Contains;
++using ::testing::ElementsAre;
++using ::testing::Not;
++
++class HuaweiCetusNamespaceTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    MockGenericVariables();
++    MockVndkVersion("31");
++    Variables::AddValue("ro.vndk.version", "31");
++    Variables::AddValue("ro.product.system.device", "cetus");
++    Variables::AddValue("SYSTEM_EXT", "/system/system_ext");
++  }
++
++  void TearDown() override {
++    MockGenericVariables();
++    Variables::AddValue("ro.product.system.device", "generic");
++  }
++};
++
++TEST_F(HuaweiCetusNamespaceTest, VendorPlatformLibrariesUseCompatibilityPaths) {
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::Vendor);
++  auto ns = BuildSystemNamespace(ctx);
++  EXPECT_THAT(ns.SearchPaths(), ElementsAre(
++      "/system/system_ext/${LIB}/cetus/system",
++      "/system/system_ext/${LIB}/cetus/system_ext",
++      "/system/system_ext/${LIB}/cetus/i18n",
++      "/system/${LIB}", "/system/system_ext/${LIB}"));
++}
++
++TEST_F(HuaweiCetusNamespaceTest, SystemProcessesUsePlatformPaths) {
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::System);
++  auto ns = BuildSystemNamespace(ctx);
++  EXPECT_THAT(ns.SearchPaths(), ElementsAre(
++      "/system/${LIB}", "/system/system_ext/${LIB}"));
++}
++
++TEST_F(HuaweiCetusNamespaceTest, OtherDevicesUsePlatformPaths) {
++  Variables::AddValue("ro.product.system.device", "generic");
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::Vendor);
++  auto ns = BuildSystemNamespace(ctx);
++  EXPECT_THAT(ns.SearchPaths(), ElementsAre(
++      "/system/${LIB}", "/system/system_ext/${LIB}"));
++}
++
++TEST_F(HuaweiCetusNamespaceTest, OtherVendorVersionsUsePlatformPaths) {
++  MockVndkVersion("32");
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::Vendor);
++  auto ns = BuildSystemNamespace(ctx);
++  EXPECT_THAT(ns.SearchPaths(), ElementsAre(
++      "/system/${LIB}", "/system/system_ext/${LIB}"));
++}
++
++TEST_F(HuaweiCetusNamespaceTest, VendorVndkExtensionsHaveExplicitSearchPaths) {
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::Vendor);
++  auto vendor = BuildVndkNamespace(ctx, VndkUserPartition::Vendor);
++  EXPECT_THAT(vendor.SearchPaths(), ElementsAre(
++      "/odm/${LIB}/vndk-sp", "/odm/${LIB}/vndk",
++      "/vendor/${LIB}/vndk-sp", "/vendor/${LIB}/vndk",
++      "/system/system_ext/${LIB}/cetus/vndk",
++      "/apex/com.android.vndk.v31/${LIB}"));
++  auto product = BuildVndkNamespace(ctx, VndkUserPartition::Product);
++  EXPECT_THAT(product.SearchPaths(), Not(Contains(
++      "/system/system_ext/${LIB}/cetus/vndk")));
++}
++
++TEST_F(HuaweiCetusNamespaceTest, VendorCanResolveHuaweiVndkInterfaces) {
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::Vendor);
++  auto ns = BuildVendorDefaultNamespace(ctx);
++  EXPECT_THAT(ns.GetLink("vndk").GetSharedLibs(),
++              Contains(kHuaweiCetusVndkLibraries));
++}
++
++TEST_F(HuaweiCetusNamespaceTest, SphalCanResolveHuaweiGraphicsInterface) {
++  Context ctx;
++  ctx.SetCurrentSection(SectionType::System);
++  auto ns = BuildSphalNamespace(ctx);
++  EXPECT_THAT(ns.GetLink("vndk").GetSharedLibs(),
++              Contains("vendor.huawei.hardware.graphics.common@1.0.so"));
++}

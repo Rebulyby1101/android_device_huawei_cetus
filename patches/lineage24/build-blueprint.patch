@@ -1,0 +1,311 @@
+diff --git a/bootstrap/command.go b/bootstrap/command.go
+index e5f6862..07095a4 100644
+--- a/bootstrap/command.go
++++ b/bootstrap/command.go
+@@ -68,7 +68,9 @@ var goModuleTypesAreWrapped = false
+ // so that it is correctly rebuilt when needed in case Blueprint is itself
+ // invoked from Ninja
+ func RunBlueprint(args Args, stopBefore StopBefore, ctx *blueprint.Context, config interface{}) ([]string, error) {
+-	runtime.GOMAXPROCS(runtime.NumCPU())
++	if os.Getenv("GOMAXPROCS") == "" {
++		runtime.GOMAXPROCS(runtime.NumCPU())
++	}
+ 
+ 	if args.NoGC {
+ 		debug.SetGCPercent(-1)
+diff --git a/proptools/hash_provider.go b/proptools/hash_provider.go
+index 7b18254..dae9c3d 100644
+--- a/proptools/hash_provider.go
++++ b/proptools/hash_provider.go
+@@ -26,6 +26,7 @@ import (
+ 	"slices"
+ 	"sort"
+ 	"strconv"
++	"sync"
+ 	"text/scanner"
+ 	"unsafe"
+ 
+@@ -432,16 +433,74 @@ func compare_values(x, y reflect.Value) int {
+ 	}
+ }
+ 
++type configurableTypeCacheKey struct {
++	typ              reflect.Type
++	preservePointers bool
++}
++
++var configurableTypeCache sync.Map
++
++// A nested value must retain pointer visits, including those in plain fields,
++// because pointer aliases share the traversal's visited-address set.
++func typeNeedsConfigurableVisit(typ reflect.Type, preservePointers bool) bool {
++	key := configurableTypeCacheKey{typ, preservePointers}
++	if cached, ok := configurableTypeCache.Load(key); ok {
++		return cached.(bool)
++	}
++	possible := typeNeedsConfigurableVisitInternal(typ, make(map[reflect.Type]bool), preservePointers)
++	// Cache only the root result. An intermediate type in a cycle may still
++	// reach a configurable through another field of an ancestor.
++	configurableTypeCache.Store(key, possible)
++	return possible
++}
++
++func typeNeedsConfigurableVisitInternal(typ reflect.Type, visited map[reflect.Type]bool, preservePointers bool) bool {
++	if visited[typ] {
++		return false
++	}
++	visited[typ] = true
++	switch typ.Kind() {
++	case reflect.Interface:
++		return true
++	case reflect.Struct:
++		if IsConfigurable(typ) {
++			return true
++		}
++		for _, field := range typeFields(typ) {
++			if HasTag(field, "blueprint", "allow_configurable_in_provider") {
++				continue
++			}
++			if typeNeedsConfigurableVisitInternal(field.Type, visited, preservePointers) {
++				return true
++			}
++		}
++	case reflect.Map:
++		return typeNeedsConfigurableVisitInternal(typ.Key(), visited, preservePointers) ||
++			typeNeedsConfigurableVisitInternal(typ.Elem(), visited, preservePointers)
++	case reflect.Pointer:
++		if preservePointers {
++			return true
++		}
++		return typeNeedsConfigurableVisitInternal(typ.Elem(), visited, preservePointers)
++	case reflect.Slice, reflect.Array:
++		return typeNeedsConfigurableVisitInternal(typ.Elem(), visited, preservePointers)
++	}
++	return false
++}
++
+ func ContainsConfigurable(value interface{}) bool {
+ 	ptrs := make(map[uintptr]bool)
+ 	v := reflect.ValueOf(value)
+-	if v.IsValid() {
++	if v.IsValid() && typeNeedsConfigurableVisit(v.Type(), false) {
+ 		return containsConfigurableInternal(v, ptrs)
+ 	}
+ 	return false
+ }
+ 
+ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
++	if !typeNeedsConfigurableVisit(v.Type(), true) {
++		return false
++	}
+ 	switch v.Kind() {
+ 	case reflect.Struct:
+ 		t := v.Type()
+@@ -458,14 +517,14 @@ func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
+ 			}
+ 		}
+ 	case reflect.Map:
++		visitKeys := typeNeedsConfigurableVisit(v.Type().Key(), true)
++		visitValues := typeNeedsConfigurableVisit(v.Type().Elem(), true)
+ 		iter := v.MapRange()
+ 		for iter.Next() {
+-			key := iter.Key()
+-			value := iter.Value()
+-			if containsConfigurableInternal(key, ptrs) {
++			if visitKeys && containsConfigurableInternal(iter.Key(), ptrs) {
+ 				return true
+ 			}
+-			if containsConfigurableInternal(value, ptrs) {
++			if visitValues && containsConfigurableInternal(iter.Value(), ptrs) {
+ 				return true
+ 			}
+ 		}
+diff --git a/proptools/hash_provider_test.go b/proptools/hash_provider_test.go
+index 82d9647..1a175e2 100644
+--- a/proptools/hash_provider_test.go
++++ b/proptools/hash_provider_test.go
+@@ -2,6 +2,7 @@ package proptools
+ 
+ import (
+ 	"slices"
++	"strconv"
+ 	"strings"
+ 	"testing"
+ 	"text/scanner"
+@@ -356,3 +357,176 @@ func TestHashCalculationExcludePosition(t *testing.T) {
+ 		t.Fatalf("Expect hash values to be equal: %d %d", hash1, hash2)
+ 	}
+ }
++
++// These cases guard type pruning without changing value-dependent checks.
++func TestContainsConfigurableTypePruning(t *testing.T) {
++	type plainNode struct {
++		Next *plainNode
++		Name string
++	}
++	type configurableNode struct {
++		Next  *configurableNode
++		Value Configurable[string]
++	}
++	type dynamicNode struct {
++		Next  *dynamicNode
++		Value any
++	}
++	type taggedNode struct {
++		Next  *taggedNode
++		Value any `blueprint:"allow_configurable_in_provider"`
++	}
++	plain := &plainNode{Name: "root"}
++	plain.Next = plain
++	dynamic := &dynamicNode{Value: "plain"}
++	dynamic.Next = dynamic
++	tagged := &taggedNode{Value: Configurable[string]{}}
++	tagged.Next = tagged
++	testCases := []struct {
++		name  string
++		value any
++		want  bool
++	}{
++		{"nil", nil, false},
++		{"typed nil", (*configurableNode)(nil), false},
++		{"plain pointer cycle", plain, false},
++		{"tagged dynamic cycle", tagged, false},
++		{"dynamic pointer cycle", dynamic, false},
++		{"dynamic configurable", &dynamicNode{Value: Configurable[string]{}}, true},
++		{"plain dynamic after configurable", &dynamicNode{Value: 7}, false},
++		{"nil dynamic", &dynamicNode{}, false},
++		{"typed nil in interface", &dynamicNode{Value: (*configurableNode)(nil)}, false},
++		{"nested map", map[string]any{"value": []any{Configurable[string]{}}}, true},
++		{"plain map", map[string][]*plainNode{"value": {plain}}, false},
++		{"map pointer key", map[*configurableNode]int{new(configurableNode): 1}, true},
++		{"configurable array", [1]Configurable[string]{}, true},
++		{"zero array", [0]Configurable[string]{}, false},
++		{"empty slice", []Configurable[string]{}, false},
++		{"nil map", map[string]Configurable[string](nil), false},
++		{"unexported field", struct{ value Configurable[string] }{}, true},
++	}
++	for _, testCase := range testCases {
++		t.Run(testCase.name, func(t *testing.T) {
++			for attempt := 0; attempt < 2; attempt++ {
++				if got := ContainsConfigurable(testCase.value); got != testCase.want {
++					t.Fatalf("attempt %d: got %v, want %v", attempt, got, testCase.want)
++				}
++			}
++		})
++	}
++}
++
++func TestContainsConfigurableTypePruningRecursiveCache(t *testing.T) {
++	type first struct {
++		Next *first
++		Peer any
++	}
++	// The same interface-bearing type must retain its value-dependent check.
++	plain := &first{}
++	plain.Next = plain
++	if ContainsConfigurable(plain) {
++		t.Fatal("plain cycle contains a configurable")
++	}
++	if !ContainsConfigurable(&first{Peer: Configurable[bool]{}}) {
++		t.Fatal("cached type hid a configurable in an interface")
++	}
++}
++
++type configurableRecursiveRoot struct {
++	Child *configurableRecursiveChild
++	Value Configurable[string]
++}
++
++type configurableRecursiveChild struct {
++	Parent *configurableRecursiveRoot
++}
++
++func TestContainsConfigurableTypePruningMutualRecursion(t *testing.T) {
++	value := &configurableRecursiveRoot{Child: &configurableRecursiveChild{}}
++	value.Child.Parent = value
++	for attempt := 0; attempt < 2; attempt++ {
++		if !ContainsConfigurable(value) {
++			t.Fatal("recursive root hid a configurable")
++		}
++		if !ContainsConfigurable(value.Child) {
++			t.Fatal("cached nested type hid a configurable through its ancestor")
++		}
++	}
++}
++
++func TestContainsConfigurableTypePruningPointerAliases(t *testing.T) {
++	type container struct {
++		Number uint64
++		Value  Configurable[string]
++	}
++	shared := &container{}
++	value := struct {
++		Number *uint64
++		Shared *container
++	}{Number: &shared.Number, Shared: shared}
++	// Existing traversal tracks pointer addresses across the whole provider.
++	if ContainsConfigurable(value) {
++		t.Fatal("type pruning changed pointer-alias visitation behavior")
++	}
++}
++
++func TestContainsConfigurableNestedPointerAliases(t *testing.T) {
++	type container struct {
++		Number uint64
++		Value  Configurable[string]
++	}
++	shared := &container{}
++	// Every nested path to Number must reserve its address before Shared is
++	// visited, even when that path's static type cannot contain a configurable.
++	cases := []any{
++		struct {
++			Numbers map[string]*uint64
++			Shared  *container
++		}{map[string]*uint64{"number": &shared.Number}, shared},
++		struct {
++			Numbers []*uint64
++			Shared  *container
++		}{[]*uint64{&shared.Number}, shared},
++		struct {
++			Numbers [1]*uint64
++			Shared  *container
++		}{[1]*uint64{&shared.Number}, shared},
++		struct {
++			Key    map[*uint64]string
++			Shared *container
++		}{map[*uint64]string{&shared.Number: "number"}, shared},
++	}
++	for index, value := range cases {
++		if ContainsConfigurable(value) {
++			t.Errorf("case %d changed pointer-alias traversal", index)
++		}
++	}
++}
++
++func TestContainsConfigurableUnexportedMap(t *testing.T) {
++	value := struct {
++		values map[string]any
++	}{map[string]any{"configurable": Configurable[bool]{}}}
++	if !ContainsConfigurable(value) {
++		t.Fatal("unexported map hid a configurable")
++	}
++}
++
++func TestContainsConfigurablePrimitiveMapAllocations(t *testing.T) {
++	value := struct {
++		Plain map[string]string
++		Other any
++	}{Plain: make(map[string]string, 4096)}
++	for index := 0; index < 4096; index++ {
++		value.Plain[strconv.Itoa(index)] = "plain"
++	}
++	ContainsConfigurable(value)
++	allocations := testing.AllocsPerRun(5, func() {
++		if ContainsConfigurable(value) {
++			t.Fatal("plain map contains a configurable")
++		}
++	})
++	if allocations > 12 {
++		t.Fatalf("primitive map traversal allocated %.0f objects", allocations)
++	}
++}

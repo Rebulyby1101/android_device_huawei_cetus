@@ -1,0 +1,2916 @@
+diff --git a/core/res/res/values/config.xml b/core/res/res/values/config.xml
+--- a/core/res/res/values/config.xml
++++ b/core/res/res/values/config.xml
+@@ -6160,6 +6160,9 @@
+     <!--If true, allows the device to load udfps components on older HIDL implementations -->
+     <bool name="allow_test_udfps" translatable="false" >false</bool>
+ 
++    <!-- Use Huawei's HIDL 2.1 fingerprint and display-engine illumination extensions. -->
++    <bool name="config_huaweiUdfps">false</bool>
++
+     <!-- The properties of a UDFPS sensor in pixels, in the order listed below: -->
+     <integer-array name="config_udfps_sensor_props" translatable="false" >
+       <!--
+@@ -8074,4 +8077,6 @@
+ 
+     <!-- Whether to explicitly disable the Video capability over IWLAN when Wi-Fi Calling is turned off. -->
+     <bool name="config_disable_video_capability_when_wfc_off">false</bool>
++    <!-- Use the Huawei Cetus two-dimensional face HAL through its Class 1 adapter. -->
++    <bool name="config_huaweiFace">false</bool>
+ </resources>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -2984,6 +2984,7 @@
+ 
+   <java-symbol type="string" name="config_biometric_prompt_ui_package" />
+   <java-symbol type="array" name="config_biometric_sensors" />
++  <java-symbol type="bool" name="config_huaweiUdfps" />
+   <java-symbol type="bool" name="allow_test_udfps" />
+   <java-symbol type="array" name="config_udfps_sensor_props" />
+   <java-symbol type="array" name="config_udfps_touch_detection_options" />
+@@ -6626,4 +6627,5 @@
+   <java-symbol type="drawable" name="ic_cross_device_sync_airplane" />
+   <!-- Disable the Video Capability over IWLAN when Wi-Fi Calling is turned off  -->
+   <java-symbol type="bool" name="config_disable_video_capability_when_wfc_off" />
+-  </resources>
++    <java-symbol type="bool" name="config_huaweiFace" />
++</resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsSurfaceView.java b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsSurfaceView.java
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsSurfaceView.java
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsSurfaceView.java
+@@ -27,6 +27,7 @@
+ import android.util.AttributeSet;
+ import android.util.Log;
+ import android.view.Surface;
++import android.view.SurfaceControl;
+ import android.view.SurfaceHolder;
+ import android.view.SurfaceView;
+ 
+@@ -58,6 +59,7 @@
+     boolean mHasValidSurface;
+ 
+     private Drawable mUdfpsIconPressed;
++    private long mIlluminationGeneration;
+ 
+     public UdfpsSurfaceView(Context context, AttributeSet attrs) {
+         super(context, attrs);
+@@ -96,10 +98,16 @@
+ 
+     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+         mHasValidSurface = false;
++        mIlluminationGeneration++;
+     }
+ 
+     public void setGhbmIlluminationListener(@Nullable GhbmIlluminationListener listener) {
++        mIlluminationGeneration++;
+         mGhbmIlluminationListener = listener;
++        if (listener == null) {
++            mAwaitingSurfaceToStartIllumination = false;
++            mOnDisplayConfigured = null;
++        }
+     }
+ 
+     /**
+@@ -134,6 +142,12 @@
+      * Immediately draws the illumination dot on this SurfaceView's surface.
+      */
+     public void drawIlluminationDot(@NonNull RectF sensorRect) {
++        drawIlluminationDot(sensorRect, null);
++    }
++
++    /** Runs the callback after SurfaceFlinger commits the illumination buffer. */
++    public void drawIlluminationDot(@NonNull RectF sensorRect,
++            @Nullable Runnable onDisplayConfigured) {
+         if (!mHasValidSurface) {
+             Log.e(TAG, "drawIlluminationDot | the surface is destroyed or was never created.");
+             return;
+@@ -149,6 +163,22 @@
+             );
+             mUdfpsIconPressed.draw(canvas);
+             canvas.drawOval(sensorRect, mSensorPaint);
++            if (onDisplayConfigured != null) {
++                long generation = mIlluminationGeneration;
++                SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
++                transaction.addTransactionCommittedListener(getContext().getMainExecutor(), () -> {
++                    if (mHasValidSurface && generation == mIlluminationGeneration
++                            && mGhbmIlluminationListener != null) {
++                        onDisplayConfigured.run();
++                    }
++                });
++                try {
++                    applyTransactionToFrame(transaction);
++                } catch (IllegalStateException e) {
++                    transaction.close();
++                    Log.e(TAG, "Illumination surface became unavailable", e);
++                }
++            }
+         } finally {
+             // Make sure the surface is never left in a bad state.
+             if (canvas != null) {
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/ui/view/UdfpsTouchOverlay.kt b/packages/SystemUI/src/com/android/systemui/biometrics/ui/view/UdfpsTouchOverlay.kt
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/ui/view/UdfpsTouchOverlay.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/ui/view/UdfpsTouchOverlay.kt
+@@ -32,6 +32,9 @@
+ class UdfpsTouchOverlay(context: Context, attrs: AttributeSet?) : FrameLayout(context, attrs) {
+     private var ghbmView: UdfpsSurfaceView? = null
+     private var udfpsDisplayMode: UdfpsDisplayModeProvider? = null
++    private var configurationGeneration = 0L
++    private val waitForIlluminationFrame =
++        context.resources.getBoolean(com.android.internal.R.bool.config_huaweiUdfps)
+ 
+     // sensorRect may be bigger than the sensor. True sensor dimensions are defined in
+     // overlayParams.sensorBounds
+@@ -50,6 +53,7 @@
+     }
+ 
+     fun configureDisplay(onDisplayConfigured: Runnable) {
++        configurationGeneration++
+         isDisplayConfigured = true
+         val gView = ghbmView
+         if (gView != null) {
+@@ -62,13 +66,27 @@
+     }
+ 
+     private fun doIlluminate(surface: Surface?, onDisplayConfigured: Runnable?) {
++        val generation = configurationGeneration
+         udfpsDisplayMode?.enable {
+-            onDisplayConfigured?.run()
+-            ghbmView?.drawIlluminationDot(RectF(sensorRect))
++            if (isDisplayConfigured && generation == configurationGeneration) {
++                val onReady = Runnable {
++                    if (isDisplayConfigured && generation == configurationGeneration) {
++                        onDisplayConfigured?.run()
++                    }
++                }
++                val view = ghbmView
++                if (waitForIlluminationFrame && view != null) {
++                    view.drawIlluminationDot(RectF(sensorRect), onReady)
++                } else {
++                    onReady.run()
++                    view?.drawIlluminationDot(RectF(sensorRect))
++                }
++            }
+         }
+     }
+ 
+     fun unconfigureDisplay() {
++        configurationGeneration++
+         isDisplayConfigured = false
+         ghbmView?.let { view ->
+             view.setGhbmIlluminationListener(null)
+diff --git a/services/core/java/com/android/server/biometrics/sensors/AuthenticationClient.java b/services/core/java/com/android/server/biometrics/sensors/AuthenticationClient.java
+--- a/services/core/java/com/android/server/biometrics/sensors/AuthenticationClient.java
++++ b/services/core/java/com/android/server/biometrics/sensors/AuthenticationClient.java
+@@ -243,7 +243,8 @@
+             }
+ 
+             // For BP, BiometricService will add the authToken to Keystore.
+-            if (!isBiometricPrompt()) {
++            if (!isBiometricPrompt()
++                    && mSensorStrength != BiometricManager.Authenticators.BIOMETRIC_CONVENIENCE) {
+                 if (mIsStrongBiometric) {
+                     mBiometricManager.resetLockoutTimeBound(getToken(),
+                             getContext().getOpPackageName(),
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java b/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java
+@@ -202,6 +202,13 @@
+                 true /* authenticated */, byteList));
+     }
+ 
++    /** Receives a real vendor match from the Cetus Class 1 face adapter. */
++    public void onHuaweiFaceAuthenticationSucceeded(int enrollmentId) {
++        final Face face = new Face("", enrollmentId, mSensorId);
++        handleResponse(FaceAuthenticationClient.class,
++                client -> client.onHuaweiFaceAuthenticated(face));
++    }
++
+     @Override
+     public void onAuthenticationFailed() {
+         final Face face = new Face("" /* name */, 0 /* faceId */, mSensorId);
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java b/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java
+@@ -239,6 +239,17 @@
+         return mLastAcquire != FACE_ACQUIRED_NOT_DETECTED
+                 && mLastAcquire != FACE_ACQUIRED_SENSOR_DIRTY
+                 && mLastAcquire != FACE_ACQUIRED_UNKNOWN;
++    }
++
++    /** Cetus's two-dimensional matcher is restricted to Class 1 keyguard authentication. */
++    public void onHuaweiFaceAuthenticated(android.hardware.face.Face face) {
++        if (!getContext().getResources().getBoolean(R.bool.config_huaweiFace)
++                || getSensorStrength() != Authenticators.BIOMETRIC_CONVENIENCE
++                || getOperationId() != 0 || !isKeyguard() || face.getBiometricId() <= 0) {
++            onError(BiometricFaceConstants.FACE_ERROR_UNABLE_TO_PROCESS, 0);
++            return;
++        }
++        onAuthenticated(face, true, new ArrayList<>());
+     }
+ 
+     @Override
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceEnrollClient.java b/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceEnrollClient.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceEnrollClient.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceEnrollClient.java
+@@ -62,6 +62,8 @@
+ import com.android.server.biometrics.sensors.ClientMonitorCompositeCallback;
+ import com.android.server.biometrics.sensors.EnrollClient;
+ import com.android.server.biometrics.sensors.face.FaceService;
++
++import com.android.server.biometrics.sensors.face.hidl.HidlToAidlSessionAdapter;
+ 
+ import java.io.IOException;
+ import java.util.ArrayList;
+@@ -268,7 +270,10 @@
+         final HardwareAuthToken hat =
+                 HardwareAuthTokenUtils.toHardwareAuthToken(mHardwareAuthToken);
+ 
+-        if (session.hasContextMethods()) {
++        if (session.getSession() instanceof HidlToAidlSessionAdapter hidl
++                && hidl.isHuaweiFace()) {
++            mCancellationSignal = hidl.enrollWithSurface(hat, features, mPreviewSurface);
++        } else if (session.hasContextMethods()) {
+             final OperationContextExt opContext = getOperationContext();
+             getBiometricContext().subscribe(opContext, ctx -> {
+                 try {
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/FaceUpdateActiveUserClient.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/FaceUpdateActiveUserClient.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/hidl/FaceUpdateActiveUserClient.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/FaceUpdateActiveUserClient.java
+@@ -19,6 +19,8 @@
+ import android.annotation.NonNull;
+ import android.content.Context;
+ import android.hardware.biometrics.face.V1_0.IBiometricsFace;
++import android.hardware.biometrics.face.V1_0.OptionalUint64;
++import android.hardware.biometrics.face.V1_0.Status;
+ import android.os.Environment;
+ import android.os.RemoteException;
+ import android.util.Slog;
+@@ -75,19 +77,27 @@
+ 
+     @Override
+     protected void startHalOperation() {
+-        final File storePath = new File(Environment.getDataVendorDeDirectory(getTargetUserId()),
+-                FACE_DATA_DIR);
+-        if (!storePath.exists()) {
+-            Slog.e(TAG, "vold has not created the directory?");
+-            mCallback.onClientFinished(this, false /* success */);
+-            return;
+-        }
+-
+         try {
+             final IBiometricsFace daemon = getFreshDaemon();
+-            daemon.setActiveUser(getTargetUserId(), storePath.getAbsolutePath());
+-            mAuthenticatorIds.put(getTargetUserId(),
+-                    mHasEnrolledBiometrics ? daemon.getAuthenticatorId().value : 0L);
++            final File storePath = new File(Environment.getDataVendorDeDirectory(getTargetUserId()),
++                    FACE_DATA_DIR);
++            if (!(daemon instanceof HuaweiFaceAdapter) && !storePath.exists()) {
++                Slog.e(TAG, "vold has not created the directory?");
++                mCallback.onClientFinished(this, false /* success */);
++                return;
++            }
++            if (daemon.setActiveUser(getTargetUserId(), storePath.getAbsolutePath()) != Status.OK) {
++                throw new RemoteException("Face HAL rejected active user");
++            }
++            long authenticatorId = 0;
++            if (mHasEnrolledBiometrics) {
++                final OptionalUint64 result = daemon.getAuthenticatorId();
++                if (result.status != Status.OK) {
++                    throw new RemoteException("Face HAL failed to read authenticator ID");
++                }
++                authenticatorId = result.value;
++            }
++            mAuthenticatorIds.put(getTargetUserId(), authenticatorId);
+             mUserStartedCallback.onUserStarted(getTargetUserId(), null, 0);
+             mCallback.onClientFinished(this, true /* success */);
+         } catch (RemoteException e) {
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java
+@@ -30,9 +30,15 @@
+ public class HidlToAidlCallbackConverter extends IBiometricsFaceClientCallback.Stub {
+ 
+     private final AidlResponseHandler mAidlResponseHandler;
++    private final boolean mIsHuaweiFace;
+ 
+     public HidlToAidlCallbackConverter(AidlResponseHandler aidlResponseHandler) {
++        this(aidlResponseHandler, false);
++    }
++
++    HidlToAidlCallbackConverter(AidlResponseHandler aidlResponseHandler, boolean isHuaweiFace) {
+         mAidlResponseHandler = aidlResponseHandler;
++        mIsHuaweiFace = isHuaweiFace;
+     }
+ 
+     @Override
+@@ -45,6 +51,16 @@
+     public void onAuthenticated(long deviceId, int faceId, int userId,
+             ArrayList<Byte> token) {
+         final boolean authenticated = faceId != 0;
++        if (authenticated && mIsHuaweiFace && token.isEmpty()) {
++            mAidlResponseHandler.onHuaweiFaceAuthenticationSucceeded(faceId);
++            return;
++        }
++        if (authenticated && token.size() != 69) {
++            mAidlResponseHandler.onError(
++                    android.hardware.biometrics.BiometricFaceConstants.FACE_ERROR_UNABLE_TO_PROCESS,
++                    0);
++            return;
++        }
+         byte[] hardwareAuthToken = new byte[token.size()];
+ 
+         for (int i = 0; i < token.size(); i++) {
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java
+@@ -30,6 +30,7 @@
+ import android.os.UserManager;
+ import android.util.Slog;
+ 
++import com.android.internal.R;
+ import com.android.internal.annotations.VisibleForTesting;
+ import com.android.server.biometrics.log.BiometricContext;
+ import com.android.server.biometrics.log.BiometricLogger;
+@@ -53,6 +54,7 @@
+     private static final String TAG = "HidlToAidlSensorAdapter";
+ 
+     private IBiometricsFace mDaemon;
++    private long mDaemonGeneration;
+     private AidlSession mSession;
+     private int mCurrentUserId = UserHandle.USER_NULL;
+     private final Runnable mInternalCleanupAndGetFeatureRunnable;
+@@ -110,8 +112,7 @@
+ 
+                     @Override
+                     public void onHardwareUnavailable() {
+-                        mDaemon = null;
+-                        mCurrentUserId = UserHandle.USER_NULL;
++                        clearDaemon();
+                     }
+                 } : aidlResponseHandlerCallback;
+     }
+@@ -123,11 +124,14 @@
+ 
+     @Override
+     public void serviceDied(long cookie) {
+-        Slog.d(TAG, "Face HAL died.");
+-        mDaemon = null;
+-        mSession = null;
+-        mCurrentUserId = UserHandle.USER_NULL;
+-        onBinderDied();
++        getHandler().post(() -> {
++            if (cookie != mDaemonGeneration) {
++                return;
++            }
++            Slog.d(TAG, "Face HAL died.");
++            clearDaemon();
++            onBinderDied();
++        });
+     }
+ 
+     @Override
+@@ -207,7 +211,9 @@
+                 + getScheduler().getCurrentClient());
+ 
+         try {
+-            mDaemon = IBiometricsFace.getService();
++            mDaemon = getContext().getResources().getBoolean(R.bool.config_huaweiFace)
++                    ? new HuaweiFaceAdapter(getContext(), getHandler())
++                    : IBiometricsFace.getService();
+         } catch (java.util.NoSuchElementException e) {
+             // Service doesn't exist or cannot be opened.
+             Slog.w(TAG, "NoSuchElementException", e);
+@@ -220,11 +226,29 @@
+             return null;
+         }
+ 
+-        mDaemon.asBinder().linkToDeath(this, 0 /* flags */);
++        final long generation = ++mDaemonGeneration;
++        final boolean linked = mDaemon instanceof HuaweiFaceAdapter
++                ? ((HuaweiFaceAdapter) mDaemon).linkToVendorDeath(this, generation)
++                : mDaemon.asBinder().linkToDeath(this, generation);
++        if (!linked) {
++            Slog.e(TAG, "Cannot watch face HAL death");
++            clearDaemon();
++            return null;
++        }
+ 
+         scheduleLoadAuthenticatorIds();
+         mInternalCleanupAndGetFeatureRunnable.run();
+         return mDaemon;
++    }
++
++    private void clearDaemon() {
++        if (mDaemon instanceof HuaweiFaceAdapter) {
++            ((HuaweiFaceAdapter) mDaemon).close();
++        }
++        mDaemon = null;
++        mSession = null;
++        mCurrentUserId = UserHandle.USER_NULL;
++        mDaemonGeneration++;
+     }
+ 
+     @VisibleForTesting void handleUserChanged(int newUserId) {
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSessionAdapter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSessionAdapter.java
+--- a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSessionAdapter.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSessionAdapter.java
+@@ -27,6 +27,7 @@
+ import android.hardware.biometrics.face.ISession;
+ import android.hardware.biometrics.face.V1_0.IBiometricsFace;
+ import android.hardware.biometrics.face.V1_0.OptionalBool;
++import android.hardware.biometrics.face.V1_0.OptionalUint64;
+ import android.hardware.biometrics.face.V1_0.Status;
+ import android.hardware.common.NativeHandle;
+ import android.hardware.face.Face;
+@@ -35,6 +36,7 @@
+ import android.os.IBinder;
+ import android.os.RemoteException;
+ import android.util.Slog;
++import android.view.Surface;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+ import com.android.server.biometrics.HardwareAuthTokenUtils;
+@@ -71,6 +73,7 @@
+     @NonNull private Supplier<IBiometricsFace> mSession;
+     private HidlToAidlCallbackConverter mHidlToAidlCallbackConverter;
+     private int mFeature = INVALID_VALUE;
++    private boolean mIsHuaweiFace;
+ 
+     public HidlToAidlSessionAdapter(Context context, Supplier<IBiometricsFace> session,
+             int userId, AidlResponseHandler aidlResponseHandler) {
+@@ -93,14 +96,20 @@
+ 
+     @Override
+     public void generateChallenge() throws RemoteException {
+-        incrementChallengeCount();
+         if (isGeneratedChallengeCacheValid()) {
++            incrementChallengeCount();
+             Slog.d(TAG, "Current challenge is cached and will be reused");
+             mHidlToAidlCallbackConverter.onChallengeGenerated(mGenerateChallengeResult);
+             return;
+         }
++        final OptionalUint64 challenge = mSession.get().generateChallenge(CHALLENGE_TIMEOUT_SEC);
++        checkHuaweiStatus(challenge.status, "generateChallenge");
++        if (mIsHuaweiFace && challenge.value == 0) {
++            throw new RemoteException("Huawei face returned an invalid challenge");
++        }
++        incrementChallengeCount();
+         mGenerateChallengeCreatedAt = mClock.millis();
+-        mGenerateChallengeResult = mSession.get().generateChallenge(CHALLENGE_TIMEOUT_SEC).value;
++        mGenerateChallengeResult = challenge.value;
+         mHidlToAidlCallbackConverter.onChallengeGenerated(mGenerateChallengeResult);
+     }
+ 
+@@ -115,9 +124,9 @@
+             mHidlToAidlCallbackConverter.onChallengeRevoked(challenge);
+             return;
+         }
++        checkHuaweiStatus(mSession.get().revokeChallenge(), "revokeChallenge");
+         mGenerateChallengeCreatedAt = INVALID_VALUE;
+         mGenerateChallengeResult = INVALID_VALUE;
+-        mSession.get().revokeChallenge();
+         mHidlToAidlCallbackConverter.onChallengeRevoked(0L);
+     }
+ 
+@@ -130,6 +139,16 @@
+     @Override
+     public ICancellationSignal enroll(HardwareAuthToken hat, byte type, byte[] features,
+             NativeHandle previewSurface) throws RemoteException {
++        return enrollWithSurface(hat, features, null);
++    }
++
++    public boolean isHuaweiFace() {
++        return mIsHuaweiFace;
++    }
++
++    /** Pass the framework-owned preview Surface to the in-process Huawei camera client. */
++    public ICancellationSignal enrollWithSurface(HardwareAuthToken hat, byte[] features,
++            Surface preview) throws RemoteException {
+         final ArrayList<Byte> token = new ArrayList<>();
+         final byte[] hardwareAuthTokenArray = HardwareAuthTokenUtils.toByteArray(hat);
+         for (byte b : hardwareAuthTokenArray) {
+@@ -148,30 +167,38 @@
+             disabledFeatures.add(BiometricFaceConstants.FEATURE_REQUIRE_REQUIRE_DIVERSITY);
+         }
+         // Preserve HIDL's attention default: the AIDL client does not request it here.
+-        mSession.get().enroll(token, ENROLL_TIMEOUT_SEC, disabledFeatures);
++        final IBiometricsFace daemon = mSession.get();
++        final int status = daemon instanceof HuaweiFaceAdapter
++                ? ((HuaweiFaceAdapter) daemon).enrollWithPreview(token, ENROLL_TIMEOUT_SEC,
++                        disabledFeatures, preview)
++                : daemon.enroll(token, ENROLL_TIMEOUT_SEC, disabledFeatures);
++        checkHuaweiStatus(status, "enroll");
+         return new Cancellation();
+     }
+ 
+     @Override
+     public ICancellationSignal authenticate(long operationId) throws RemoteException {
+-        mSession.get().authenticate(operationId);
++        checkHuaweiStatus(mSession.get().authenticate(operationId), "authenticate");
+         return new Cancellation();
+     }
+ 
+     @Override
+     public ICancellationSignal detectInteraction() throws RemoteException {
++        if (mIsHuaweiFace) {
++            throw new RemoteException("Huawei 2D face does not support interaction detection");
++        }
+         mSession.get().authenticate(0);
+         return new Cancellation();
+     }
+ 
+     @Override
+     public void enumerateEnrollments() throws RemoteException {
+-        mSession.get().enumerate();
++        checkHuaweiStatus(mSession.get().enumerate(), "enumerate");
+     }
+ 
+     @Override
+     public void removeEnrollments(int[] enrollmentIds) throws RemoteException {
+-        mSession.get().remove(enrollmentIds[0]);
++        checkHuaweiStatus(mSession.get().remove(enrollmentIds[0]), "remove");
+     }
+ 
+     /**
+@@ -228,7 +255,9 @@
+ 
+     @Override
+     public void getAuthenticatorId() throws RemoteException {
+-        long authenticatorId = mSession.get().getAuthenticatorId().value;
++        final OptionalUint64 result = mSession.get().getAuthenticatorId();
++        checkHuaweiStatus(result.status, "getAuthenticatorId");
++        long authenticatorId = result.value;
+         mHidlToAidlCallbackConverter.onAuthenticatorIdRetrieved(authenticatorId);
+     }
+ 
+@@ -244,7 +273,7 @@
+         for (byte b : HardwareAuthTokenUtils.toByteArray(hat)) {
+             hardwareAuthToken.add(b);
+         }
+-        mSession.get().resetLockout(hardwareAuthToken);
++        checkHuaweiStatus(mSession.get().resetLockout(hardwareAuthToken), "resetLockout");
+     }
+ 
+     @Override
+@@ -319,10 +348,15 @@
+     }
+ 
+     private void setCallback(AidlResponseHandler aidlResponseHandler) {
+-        mHidlToAidlCallbackConverter = new HidlToAidlCallbackConverter(aidlResponseHandler);
++        final IBiometricsFace daemon = mSession.get();
++        mIsHuaweiFace = daemon instanceof HuaweiFaceAdapter;
++        mHidlToAidlCallbackConverter =
++                new HidlToAidlCallbackConverter(aidlResponseHandler, mIsHuaweiFace);
+         try {
+-            if (mSession.get() != null) {
+-                long halId = mSession.get().setCallback(mHidlToAidlCallbackConverter).value;
++            if (daemon != null) {
++                final OptionalUint64 result = daemon.setCallback(mHidlToAidlCallbackConverter);
++                checkHuaweiStatus(result.status, "setCallback");
++                long halId = result.value;
+                 Slog.d(TAG, "Face HAL ready, HAL ID: " + halId);
+                 if (halId == 0) {
+                     Slog.d(TAG, "Unable to set HIDL callback.");
+@@ -335,6 +369,12 @@
+         }
+     }
+ 
++    private void checkHuaweiStatus(int status, String operation) throws RemoteException {
++        if (mIsHuaweiFace && status != Status.OK) {
++            throw new RemoteException("Huawei face " + operation + " failed, status=" + status);
++        }
++    }
++
+     private int getFaceId() {
+         FaceManager faceManager = mContext.getSystemService(FaceManager.class);
+         List<Face> faces = faceManager.getEnrolledFaces(mUserId);
+@@ -357,7 +397,7 @@
+         @Override
+         public void cancel() throws RemoteException {
+             try {
+-                mSession.get().cancel();
++                checkHuaweiStatus(mSession.get().cancel(), "cancel");
+             } catch (RemoteException e) {
+                 Slog.e(TAG, "Remote exception when requesting cancel", e);
+             }
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java
+new file mode 100644
+--- /dev/null
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java
+@@ -0,0 +1,906 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.face.hidl;
++
++import android.content.Context;
++import android.hardware.biometrics.face.V1_0.FaceAcquiredInfo;
++import android.hardware.biometrics.face.V1_0.FaceError;
++import android.hardware.biometrics.face.V1_0.Feature;
++import android.hardware.biometrics.face.V1_0.IBiometricsFace;
++import android.hardware.biometrics.face.V1_0.IBiometricsFaceClientCallback;
++import android.hardware.biometrics.face.V1_0.OptionalBool;
++import android.hardware.biometrics.face.V1_0.OptionalUint64;
++import android.hardware.biometrics.face.V1_0.Status;
++import android.os.Handler;
++import android.os.IHwBinder;
++import android.os.RemoteException;
++import android.os.SystemClock;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.Slog;
++import android.view.Surface;
++
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashSet;
++
++/** Adapts Cetus's two-dimensional face HAL to the legacy Class 1 face interface. */
++final class HuaweiFaceAdapter extends IBiometricsFace.Stub {
++    private static final String TAG = "HuaweiFaceAdapter";
++    private static final int ENROLL = 1;
++    private static final int AUTHENTICATE = 2;
++    private static final int REMOVE = 3;
++    private static final int QUEUED = 0;
++    private static final int INITIALIZING = 1;
++    private static final int OPENING_CAMERA = 2;
++    private static final int RUNNING = 3;
++    private static final int CANCELING = 4;
++    private static final int RELEASING = 5;
++    private static final int ROLLING_BACK = 6;
++    private static final long LIFECYCLE_TIMEOUT_MS = 5_000;
++    private static final long AUTH_TIMEOUT_MS = 30_000;
++
++    private final Context mContext;
++    private final Handler mHandler;
++    private final HuaweiFaceHal mHal;
++    private final HuaweiFaceCamera mCamera;
++    private final long mDeviceId;
++    private IBiometricsFaceClientCallback mCallback;
++    private int mCallbackUserId = UserHandle.USER_NULL;
++    private HuaweiFaceHal.Callback mVendorCallback;
++    private IHwBinder.DeathRecipient mDeathRecipient;
++    private ArrayList<Integer> mFaceIds = new ArrayList<>();
++    private HuaweiFaceLockout mLockout;
++    private int mUserId = UserHandle.USER_NULL;
++    private boolean mAvailable = true;
++    private boolean mAttentionRequired = true;
++    private long mChallenge;
++    private long mChallengeDeadline;
++    private Operation mOperation;
++    private Runnable mLockoutTimeout;
++
++    private static final class Operation {
++        final int kind;
++        final int userId;
++        final IBiometricsFaceClientCallback callback;
++        final ArrayList<Integer> templates;
++        final ArrayList<Integer> removed = new ArrayList<>();
++        final String owner;
++        int phase = QUEUED;
++        boolean canceled;
++        boolean matched;
++        boolean failed;
++        boolean attention;
++        int error;
++        int enrolledId;
++        byte[] hat;
++        Surface preview;
++        long duration;
++        Runnable timeout;
++
++        Operation(int kind, int userId, IBiometricsFaceClientCallback callback,
++                ArrayList<Integer> templates) {
++            this.kind = kind;
++            this.userId = userId;
++            this.callback = callback;
++            this.templates = new ArrayList<>(templates);
++            owner = kind == AUTHENTICATE ? "com.android.systemui" : "com.android.settings";
++        }
++    }
++
++    private interface ClientAction {
++        void run(IBiometricsFaceClientCallback callback) throws RemoteException;
++    }
++
++    HuaweiFaceAdapter(Context context, Handler handler) throws RemoteException {
++        mContext = context;
++        mHandler = handler;
++        mHal = HuaweiFaceHal.connect();
++        mCamera = new HuaweiFaceCamera(context, handler, this::onImage,
++                this::onCameraReady, this::onCameraError);
++        mVendorCallback = new HuaweiFaceHal.Callback(handler, (event, first, second, third) -> {});
++        mDeviceId = mHal.setNotify(mVendorCallback);
++        if (mDeviceId == 0) {
++            throw new RemoteException("Huawei face callback registration failed");
++        }
++    }
++
++    synchronized boolean linkToVendorDeath(IHwBinder.DeathRecipient recipient, long cookie) {
++        if (!mAvailable || !mHal.asBinder().linkToDeath(recipient, cookie)) {
++            return false;
++        }
++        mDeathRecipient = recipient;
++        return true;
++    }
++
++    synchronized void close() {
++        mAvailable = false;
++        if (mDeathRecipient != null) {
++            mHal.asBinder().unlinkToDeath(mDeathRecipient);
++            mDeathRecipient = null;
++        }
++        final Operation operation = mOperation;
++        if (operation != null) {
++            clearTimeout(operation);
++            eraseToken(operation);
++            mOperation = null;
++        }
++        if (mLockoutTimeout != null) {
++            mHandler.removeCallbacks(mLockoutTimeout);
++            mLockoutTimeout = null;
++        }
++        mCallback = null;
++        mChallenge = 0;
++        mHandler.post(() -> {
++            mCamera.stop();
++            releaseAbandonedOperation(operation);
++        });
++    }
++
++    @Override
++    public synchronized OptionalUint64 setCallback(IBiometricsFaceClientCallback callback) {
++        final OptionalUint64 result = new OptionalUint64();
++        result.status = callback != null && mAvailable && mOperation == null
++                ? Status.OK : Status.INTERNAL_ERROR;
++        result.value = result.status == Status.OK ? mDeviceId : 0;
++        if (result.status == Status.OK) {
++            mCallback = callback;
++            mCallbackUserId = mUserId;
++            publishLockout();
++        }
++        return result;
++    }
++
++    @Override
++    public synchronized int setActiveUser(int userId, String storePath) throws RemoteException {
++        if (!idle() || userId < 0) {
++            return Status.ILLEGAL_ARGUMENT;
++        }
++        if (mUserId != userId && mChallenge != 0) {
++            if (mHal.postEnroll() != 0) {
++                return Status.INTERNAL_ERROR;
++            }
++            mChallenge = 0;
++        }
++        final ArrayList<Integer> templates = readTemplates(userId);
++        final HuaweiFaceLockout lockout = new HuaweiFaceLockout(mContext, userId);
++        mUserId = userId;
++        mFaceIds = templates;
++        mLockout = lockout;
++        mAttentionRequired = Settings.Secure.getIntForUser(mContext.getContentResolver(),
++                Settings.Secure.FACE_UNLOCK_ATTENTION_REQUIRED, 1, userId) != 0;
++        publishLockout();
++        return Status.OK;
++    }
++
++    @Override
++    public synchronized OptionalUint64 generateChallenge(int timeoutSec) throws RemoteException {
++        final OptionalUint64 result = new OptionalUint64();
++        result.status = Status.INTERNAL_ERROR;
++        if (idle() && mUserId >= 0 && timeoutSec > 0) {
++            mChallenge = mHal.preEnroll();
++            mChallengeDeadline = SystemClock.elapsedRealtime()
++                    + Math.min(timeoutSec, 600) * 1_000L;
++            result.value = mChallenge;
++            result.status = mChallenge != 0 ? Status.OK : Status.INTERNAL_ERROR;
++        }
++        return result;
++    }
++
++    @Override
++    public synchronized int revokeChallenge() throws RemoteException {
++        if (!idle()) {
++            return Status.INTERNAL_ERROR;
++        }
++        final int result = mHal.postEnroll();
++        if (result == 0) {
++            mChallenge = 0;
++        }
++        return result == 0 ? Status.OK : Status.INTERNAL_ERROR;
++    }
++
++    @Override
++    public int enroll(ArrayList<Byte> hat, int timeoutSec, ArrayList<Integer> disabledFeatures) {
++        return enrollWithPreview(hat, timeoutSec, disabledFeatures, null);
++    }
++
++    synchronized int enrollWithPreview(ArrayList<Byte> hat, int timeoutSec,
++            ArrayList<Integer> disabledFeatures, Surface preview) {
++        if (!ready() || !mFaceIds.isEmpty() || mChallenge == 0
++                || SystemClock.elapsedRealtime() >= mChallengeDeadline || timeoutSec <= 0
++                || hat == null || hat.size() != 69 || disabledFeatures == null) {
++            return Status.ILLEGAL_ARGUMENT;
++        }
++        final Operation operation = new Operation(ENROLL, mUserId, mCallback, mFaceIds);
++        operation.hat = toArray(hat);
++        operation.attention = !disabledFeatures.contains(Feature.REQUIRE_ATTENTION);
++        operation.duration = Math.min(timeoutSec, 75) * 1_000L;
++        operation.preview = preview;
++        queue(operation);
++        return Status.OK;
++    }
++
++    @Override
++    public synchronized int authenticate(long operationId) {
++        if (!ready() || operationId != 0) {
++            return Status.ILLEGAL_ARGUMENT;
++        }
++        if (mFaceIds.size() != 1) {
++            return Status.NOT_ENROLLED;
++        }
++        final Operation operation = new Operation(AUTHENTICATE, mUserId, mCallback, mFaceIds);
++        operation.attention = mAttentionRequired;
++        operation.duration = AUTH_TIMEOUT_MS;
++        queue(operation);
++        return Status.OK;
++    }
++
++    private boolean idle() {
++        return mAvailable && mOperation == null;
++    }
++
++    private boolean ready() {
++        return idle() && mUserId >= 0 && mCallback != null
++                && mCallbackUserId == mUserId && mLockout != null;
++    }
++
++    private void queue(Operation operation) {
++        mOperation = operation;
++        mHandler.post(() -> begin(operation));
++    }
++
++    private synchronized void begin(Operation operation) {
++        if (!current(operation)) {
++            return;
++        }
++        try {
++            if (operation.canceled) {
++                complete(operation);
++                return;
++            }
++            mVendorCallback = new HuaweiFaceHal.Callback(mHandler,
++                    (event, first, second, third) -> onEvent(operation, event, first, second, third));
++            if (mHal.setNotify(mVendorCallback) != mDeviceId) {
++                throw new RemoteException("Huawei face device changed");
++            }
++            if (operation.kind == REMOVE) {
++                removeNext(operation);
++                return;
++            }
++            if (operation.kind == AUTHENTICATE) {
++                long duration = mLockout.duration();
++                if (duration == 0 && mHal.command(206, new ArrayList<>()) != 0) {
++                    mLockout.recordVendorLockout(false);
++                    duration = mLockout.duration();
++                }
++                if (duration != 0) {
++                    operation.error = duration == Long.MAX_VALUE
++                            ? FaceError.LOCKOUT_PERMANENT : FaceError.LOCKOUT;
++                    complete(operation);
++                    return;
++                }
++            }
++            operation.phase = INITIALIZING;
++            final int result = mHal.init(operation.owner);
++            if (result != 0) {
++                throw new RemoteException("Huawei face init rejected: " + result);
++            }
++            armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++        } catch (RemoteException | IOException | RuntimeException e) {
++            invalidate(operation, e);
++        }
++    }
++
++    private synchronized void onCameraReady() {
++        final Operation operation = mOperation;
++        if (operation == null || operation.phase != OPENING_CAMERA || operation.canceled) {
++            return;
++        }
++        try {
++            if (mHal.command(112, bytes((byte) (operation.attention ? 1 : 0))) != 0) {
++                abort(operation, FaceError.UNABLE_TO_PROCESS);
++                return;
++            }
++            final int result;
++            if (operation.kind == ENROLL) {
++                if (mHal.command(208, bytes((byte) 0)) != 0) {
++                    abort(operation, FaceError.UNABLE_TO_PROCESS);
++                    return;
++                }
++                result = mHal.enroll(operation.hat, operation.userId);
++                eraseToken(operation);
++            } else {
++                if (mHal.setFlag(0) != 0) {
++                    abort(operation, FaceError.UNABLE_TO_PROCESS);
++                    return;
++                }
++                result = mHal.authenticate(0, operation.userId);
++            }
++            if (result != 0) {
++                operation.error = mapError(result);
++                release(operation);
++                return;
++            }
++            operation.phase = RUNNING;
++            armTimeout(operation, operation.duration);
++        } catch (RemoteException | RuntimeException e) {
++            invalidate(operation, e);
++        }
++    }
++
++    private synchronized void onImage(byte[] nv21) {
++        final Operation operation = mOperation;
++        if (operation == null || operation.phase != RUNNING || operation.canceled) {
++            return;
++        }
++        try {
++            if (nv21.length != 640 * 480 * 3 / 2 || mHal.sendImage(nv21) != 0) {
++                abort(operation, FaceError.UNABLE_TO_PROCESS);
++            }
++        } catch (RemoteException | RuntimeException e) {
++            invalidate(operation, e);
++        }
++    }
++
++    private synchronized void onCameraError() {
++        if (mOperation != null) {
++            abort(mOperation, FaceError.HW_UNAVAILABLE);
++        }
++    }
++
++    private synchronized void onEvent(Operation operation, int event, int first, int second,
++            int third) {
++        if (!current(operation)) {
++            return;
++        }
++        try {
++            switch (event) {
++                case 7: // onInitResult
++                    if (operation.phase != INITIALIZING) {
++                        return;
++                    }
++                    if (first != 0 || operation.canceled) {
++                        if (!operation.canceled) {
++                            operation.error = mapError(first);
++                        }
++                        release(operation);
++                        return;
++                    }
++                    operation.phase = OPENING_CAMERA;
++                    armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++                    mCamera.start(operation.preview);
++                    break;
++                case 8: // onReleaseResult is the operation boundary.
++                    if (operation.phase != RELEASING) {
++                        return;
++                    }
++                    if (first != 0) {
++                        throw new RemoteException("Huawei face release failed: " + first);
++                    }
++                    if (operation.kind == ENROLL && operation.error != 0 && operation.enrolledId > 0) {
++                        rollbackEnrollment(operation);
++                    } else {
++                        complete(operation);
++                    }
++                    break;
++                case 1: // onEnrollResult(faceId, userId, error)
++                    if (operation.kind != ENROLL || (operation.phase != RUNNING
++                            && operation.phase != CANCELING && operation.phase != RELEASING)) {
++                        return;
++                    }
++                    requireUser(operation, second);
++                    if (third == 0) {
++                        if (first <= 0) {
++                            throw new IllegalStateException("Invalid enrolled face ID");
++                        }
++                        operation.enrolledId = first;
++                    } else if (!operation.canceled) {
++                        operation.error = mapError(third);
++                    }
++                    if (operation.phase != RELEASING) {
++                        release(operation);
++                    }
++                    break;
++                case 3: // onAuthenticationResult(userId, error)
++                    if (operation.kind != AUTHENTICATE || (operation.phase != RUNNING
++                            && operation.phase != CANCELING)) {
++                        return;
++                    }
++                    requireUser(operation, first);
++                    if (!operation.canceled && operation.error == 0) {
++                        if (second == 0) {
++                            operation.matched = true;
++                        } else if (second == 1 || second == 3) {
++                            operation.failed = true;
++                            mLockout.recordFailure();
++                            if (mLockout.duration() != 0) {
++                                operation.error = mLockout.duration() == Long.MAX_VALUE
++                                        ? FaceError.LOCKOUT_PERMANENT : FaceError.LOCKOUT;
++                            }
++                        } else {
++                            if (second == 8 || second == 19) {
++                                mLockout.recordVendorLockout(second == 19);
++                            }
++                            operation.error = mapError(second);
++                        }
++                    }
++                    release(operation);
++                    break;
++                case 2: // onEnrollAcquired(acquiredInfo, process)
++                case 4: // onAuthenticationAcquired(acquiredInfo)
++                    if (operation.phase == RUNNING && !operation.canceled
++                            && event == (operation.kind == ENROLL ? 2 : 4)) {
++                        final int acquired = mapAcquired(first);
++                        deliver(operation.callback, callback -> callback.onAcquired(mDeviceId,
++                                operation.userId, acquired,
++                                acquired == FaceAcquiredInfo.VENDOR ? first : 0));
++                    }
++                    break;
++                case 5: // onCancel(type)
++                    if (operation.phase == CANCELING
++                            || (operation.phase == INITIALIZING && operation.canceled)) {
++                        release(operation);
++                    }
++                    break;
++                case 6: // onRemovedResult(userId, error)
++                    if ((operation.kind != REMOVE || operation.phase != RUNNING)
++                            && operation.phase != ROLLING_BACK) {
++                        return;
++                    }
++                    requireUser(operation, first);
++                    if (second != 0) {
++                        throw new RemoteException("Huawei face removal failed: " + second);
++                    }
++                    mFaceIds = readTemplates(operation.userId);
++                    if (operation.phase == ROLLING_BACK) {
++                        if (mFaceIds.contains(operation.enrolledId)) {
++                            throw new IllegalStateException("Canceled enrollment remains in HAL");
++                        }
++                        complete(operation);
++                    } else {
++                        final int id = operation.templates.get(operation.removed.size());
++                        if (mFaceIds.contains(id)) {
++                            throw new IllegalStateException("Removed face remains in HAL");
++                        }
++                        operation.removed.add(id);
++                        removeNext(operation);
++                    }
++                    break;
++                default:
++                    break;
++            }
++        } catch (RemoteException | IOException | RuntimeException e) {
++            invalidate(operation, e);
++        }
++    }
++
++    @Override
++    public synchronized int cancel() {
++        final Operation operation = mOperation;
++        if (operation == null) {
++            return mAvailable ? Status.OK : Status.INTERNAL_ERROR;
++        }
++        if (operation.kind == REMOVE) {
++            // Report the actual committed template deletion to the framework.
++            return Status.OK;
++        }
++        operation.canceled = true;
++        operation.error = FaceError.CANCELED;
++        mHandler.post(() -> cancelOperation(operation));
++        return Status.OK;
++    }
++
++    private synchronized void cancelOperation(Operation operation) {
++        if (!current(operation)) {
++            return;
++        }
++        abort(operation, FaceError.CANCELED);
++    }
++
++    private void abort(Operation operation, int error) {
++        operation.error = error;
++        operation.matched = false;
++        mCamera.stop();
++        try {
++            switch (operation.phase) {
++                case QUEUED:
++                    complete(operation);
++                    break;
++                case INITIALIZING:
++                    if (mHal.cancelInit() != 0) {
++                        throw new RemoteException("Huawei face cancelInit failed");
++                    }
++                    // Wait for the init result before releasing initialized resources.
++                    armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++                    break;
++                case OPENING_CAMERA:
++                    release(operation);
++                    break;
++                case RUNNING:
++                    if (operation.kind == REMOVE) {
++                        // Removal has already been submitted. Reconcile its actual result.
++                        return;
++                    }
++                    final int result = operation.kind == ENROLL
++                            ? mHal.cancelEnroll() : mHal.cancelAuthenticate();
++                    if (result != 0) {
++                        throw new RemoteException("Huawei face cancel failed: " + result);
++                    }
++                    operation.phase = CANCELING;
++                    armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++                    break;
++                default:
++                    break;
++            }
++        } catch (RemoteException | IOException | RuntimeException e) {
++            invalidate(operation, e);
++        }
++    }
++
++    private void release(Operation operation) throws RemoteException {
++        mCamera.stop();
++        eraseToken(operation);
++        if (operation.phase == RELEASING) {
++            return;
++        }
++        operation.phase = RELEASING;
++        if (mHal.release(operation.owner) != 0) {
++            throw new RemoteException("Huawei face release rejected");
++        }
++        armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++    }
++
++    private void complete(Operation operation) throws RemoteException, IOException {
++        clearTimeout(operation);
++        mCamera.stop();
++        eraseToken(operation);
++        if (operation.kind == ENROLL && operation.enrolledId > 0
++                && operation.error == 0 && !operation.canceled) {
++            mFaceIds = readTemplates(operation.userId);
++            if (!mFaceIds.contains(operation.enrolledId) || mFaceIds.size() != 1) {
++                throw new IllegalStateException("Enrollment result does not match HAL templates");
++            }
++            if (!Settings.Secure.putIntForUser(mContext.getContentResolver(),
++                    Settings.Secure.FACE_UNLOCK_ATTENTION_REQUIRED,
++                    operation.attention ? 1 : 0, operation.userId)) {
++                operation.error = FaceError.UNABLE_TO_PROCESS;
++                rollbackEnrollment(operation);
++                return;
++            }
++            mAttentionRequired = operation.attention;
++        }
++        if (operation.matched && !operation.canceled && operation.error == 0) {
++            mFaceIds = readTemplates(operation.userId);
++            if (!mFaceIds.equals(operation.templates) || mFaceIds.size() != 1) {
++                throw new IllegalStateException("Face templates changed during authentication");
++            }
++            mLockout.reset();
++        }
++        mOperation = null;
++        publishLockout();
++        if (operation.error != 0) {
++            deliver(operation.callback, callback -> callback.onError(mDeviceId, operation.userId,
++                    operation.error, 0));
++        } else if (operation.kind == ENROLL) {
++            if (operation.enrolledId <= 0) {
++                throw new IllegalStateException("Enrollment ended without a template");
++            }
++            deliver(operation.callback, callback -> callback.onEnrollResult(mDeviceId,
++                    operation.enrolledId, operation.userId, 0));
++        } else if (operation.kind == REMOVE) {
++            deliver(operation.callback, callback -> callback.onRemoved(mDeviceId,
++                    operation.removed, operation.userId));
++        } else {
++            if (!operation.matched && !operation.failed) {
++                throw new IllegalStateException("Authentication ended without a result");
++            }
++            final int id = operation.matched ? operation.templates.get(0) : 0;
++            // The vendor match is Class 1. It supplies no KeyMint authentication token.
++            deliver(operation.callback, callback -> callback.onAuthenticated(mDeviceId, id,
++                    operation.userId, new ArrayList<>()));
++        }
++    }
++
++    private void rollbackEnrollment(Operation operation) throws RemoteException {
++        operation.phase = ROLLING_BACK;
++        if (mHal.remove(operation.enrolledId, operation.userId) != 0) {
++            throw new RemoteException("Cannot roll back incomplete enrollment");
++        }
++        armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++    }
++
++    private void removeNext(Operation operation) throws RemoteException, IOException {
++        clearTimeout(operation);
++        if (operation.removed.size() == operation.templates.size()) {
++            complete(operation);
++            return;
++        }
++        operation.phase = RUNNING;
++        final int id = operation.templates.get(operation.removed.size());
++        if (mHal.remove(id, operation.userId) != 0) {
++            throw new RemoteException("Huawei face removal rejected");
++        }
++        armTimeout(operation, LIFECYCLE_TIMEOUT_MS);
++    }
++
++    @Override
++    public synchronized int remove(int faceId) {
++        if (!ready()) {
++            return Status.INTERNAL_ERROR;
++        }
++        final ArrayList<Integer> targets = new ArrayList<>(mFaceIds);
++        if (faceId != 0) {
++            if (!targets.contains(faceId)) {
++                return Status.NOT_ENROLLED;
++            }
++            targets.removeIf(id -> id != faceId);
++        }
++        queue(new Operation(REMOVE, mUserId, mCallback, targets));
++        return Status.OK;
++    }
++
++    @Override
++    public synchronized int enumerate() throws RemoteException {
++        if (!ready()) {
++            return Status.INTERNAL_ERROR;
++        }
++        mFaceIds = readTemplates(mUserId);
++        final IBiometricsFaceClientCallback callback = mCallback;
++        final int userId = mUserId;
++        final ArrayList<Integer> templates = new ArrayList<>(mFaceIds);
++        mHandler.post(() -> deliver(callback,
++                client -> client.onEnumerate(mDeviceId, templates, userId)));
++        return Status.OK;
++    }
++
++    @Override
++    public synchronized OptionalUint64 getAuthenticatorId() {
++        final OptionalUint64 result = new OptionalUint64();
++        result.status = mAvailable ? Status.OK : Status.INTERNAL_ERROR;
++        result.value = 0;
++        return result;
++    }
++
++    @Override
++    public synchronized int setFeature(int feature, boolean enabled, ArrayList<Byte> hat,
++            int faceId) throws RemoteException {
++        if (feature != Feature.REQUIRE_ATTENTION) {
++            return Status.OPERATION_NOT_SUPPORTED;
++        }
++        if (!ready() || !mFaceIds.contains(faceId) || hat == null || hat.size() != 69) {
++            return Status.ILLEGAL_ARGUMENT;
++        }
++        if (resetLockout(hat) != Status.OK
++                || mHal.command(112, bytes((byte) (enabled ? 1 : 0))) != 0) {
++            return Status.INTERNAL_ERROR;
++        }
++        try {
++            if (Settings.Secure.putIntForUser(mContext.getContentResolver(),
++                    Settings.Secure.FACE_UNLOCK_ATTENTION_REQUIRED, enabled ? 1 : 0, mUserId)) {
++                mAttentionRequired = enabled;
++                return Status.OK;
++            }
++        } catch (RuntimeException e) {
++            mAvailable = false;
++            Slog.e(TAG, "Cannot persist face attention preference", e);
++        }
++        try {
++            final int status = mHal.command(112, bytes((byte) (mAttentionRequired ? 1 : 0)));
++            if (status != 0) {
++                mAvailable = false;
++                Slog.e(TAG, "Cannot restore face attention setting: " + status);
++            }
++        } catch (RemoteException | RuntimeException e) {
++            mAvailable = false;
++            Slog.e(TAG, "Cannot restore face attention setting", e);
++        }
++        return Status.INTERNAL_ERROR;
++    }
++
++    @Override
++    public synchronized OptionalBool getFeature(int feature, int faceId) {
++        final OptionalBool result = new OptionalBool();
++        result.status = ready() && mFaceIds.contains(faceId)
++                && feature == Feature.REQUIRE_ATTENTION
++                ? Status.OK : Status.OPERATION_NOT_SUPPORTED;
++        result.value = result.status == Status.OK && mAttentionRequired;
++        return result;
++    }
++
++    @Override
++    public synchronized int resetLockout(ArrayList<Byte> hat) throws RemoteException {
++        if (!ready() || hat == null || hat.size() != 69) {
++            return Status.ILLEGAL_ARGUMENT;
++        }
++        if (mHal.command(207, hat) != 0) {
++            return Status.ILLEGAL_ARGUMENT;
++        }
++        try {
++            mLockout.reset();
++            publishLockout();
++            return Status.OK;
++        } catch (IOException e) {
++            mAvailable = false;
++            Slog.e(TAG, "Cannot persist credential-confirmed lockout reset", e);
++            return Status.INTERNAL_ERROR;
++        }
++    }
++
++    @Override
++    public int userActivity() {
++        return Status.OK;
++    }
++
++    private ArrayList<Integer> readTemplates(int userId) throws RemoteException {
++        final ArrayList<Integer> templates = mHal.setActiveGroup(userId);
++        if (templates == null || templates.contains(null) || templates.stream().anyMatch(id -> id <= 0)
++                || new HashSet<>(templates).size() != templates.size()) {
++            throw new IllegalStateException("Invalid Huawei face template list");
++        }
++        return templates;
++    }
++
++    private void publishLockout() {
++        if (mCallback == null || mCallbackUserId != mUserId || mLockout == null) {
++            return;
++        }
++        if (mLockoutTimeout != null) {
++            mHandler.removeCallbacks(mLockoutTimeout);
++            mLockoutTimeout = null;
++        }
++        final long duration = mLockout.duration();
++        final IBiometricsFaceClientCallback callback = mCallback;
++        deliver(callback, client -> client.onLockoutChanged(duration));
++        if (duration > 0 && duration != Long.MAX_VALUE) {
++            final HuaweiFaceLockout lockout = mLockout;
++            mLockoutTimeout = () -> onLockoutTimeout(lockout);
++            mHandler.postDelayed(mLockoutTimeout, duration);
++        }
++    }
++
++    private synchronized void onLockoutTimeout(HuaweiFaceLockout lockout) {
++        if (mAvailable && mLockout == lockout) {
++            publishLockout();
++        }
++    }
++
++    private void armTimeout(Operation operation, long duration) {
++        clearTimeout(operation);
++        operation.timeout = () -> onTimeout(operation);
++        mHandler.postDelayed(operation.timeout, duration);
++    }
++
++    private void clearTimeout(Operation operation) {
++        if (operation.timeout != null) {
++            mHandler.removeCallbacks(operation.timeout);
++            operation.timeout = null;
++        }
++    }
++
++    private synchronized void onTimeout(Operation operation) {
++        if (!current(operation)) {
++            return;
++        }
++        if (operation.phase == RUNNING && operation.kind != REMOVE) {
++            abort(operation, FaceError.TIMEOUT);
++        } else {
++            invalidate(operation, new IOException("Huawei face lifecycle timeout"));
++        }
++    }
++
++    private boolean current(Operation operation) {
++        return mAvailable && mOperation == operation;
++    }
++
++    private void invalidate(Operation operation, Exception error) {
++        Slog.e(TAG, "Huawei face session is unavailable", error);
++        mAvailable = false;
++        clearTimeout(operation);
++        eraseToken(operation);
++        mCamera.stop();
++        mOperation = null;
++        releaseAbandonedOperation(operation);
++        deliver(operation.callback, callback -> callback.onError(mDeviceId, operation.userId,
++                FaceError.HW_UNAVAILABLE, 0));
++    }
++
++    private void releaseAbandonedOperation(Operation operation) {
++        if (operation == null || operation.kind == REMOVE || operation.phase == QUEUED
++                || operation.phase >= RELEASING) {
++            return;
++        }
++        operation.phase = RELEASING;
++        try {
++            if (mHal.release(operation.owner) != 0) {
++                throw new RemoteException("Huawei face abandoned owner release rejected");
++            }
++        } catch (RemoteException | RuntimeException e) {
++            Slog.e(TAG, "Cannot release abandoned Huawei face owner", e);
++        }
++    }
++
++    private static void requireUser(Operation operation, int userId) {
++        if (operation.userId != userId) {
++            throw new IllegalStateException("Huawei face result belongs to another user");
++        }
++    }
++
++    private static void eraseToken(Operation operation) {
++        if (operation.hat != null) {
++            Arrays.fill(operation.hat, (byte) 0);
++            operation.hat = null;
++        }
++    }
++
++    private static void deliver(IBiometricsFaceClientCallback callback, ClientAction action) {
++        try {
++            action.run(callback);
++        } catch (RemoteException e) {
++            Slog.e(TAG, "Face client callback failed", e);
++        }
++    }
++
++    private static byte[] toArray(ArrayList<Byte> data) {
++        final byte[] result = new byte[data.size()];
++        for (int i = 0; i < result.length; i++) {
++            result[i] = data.get(i);
++        }
++        return result;
++    }
++
++    private static ArrayList<Byte> bytes(byte value) {
++        final ArrayList<Byte> result = new ArrayList<>();
++        result.add(value);
++        return result;
++    }
++
++    private static int mapError(int error) {
++        switch (error) {
++            case 2: return FaceError.CANCELED;
++            case 4: return FaceError.TIMEOUT;
++            case 5:
++            case 6: return FaceError.HW_UNAVAILABLE;
++            case 7:
++            case 16: return FaceError.NO_SPACE;
++            case 8: return FaceError.LOCKOUT;
++            case 10: return FaceError.UNABLE_TO_PROCESS;
++            case 19: return FaceError.LOCKOUT_PERMANENT;
++            default: return FaceError.UNABLE_TO_PROCESS;
++        }
++    }
++
++    private static int mapAcquired(int acquired) {
++        switch (acquired) {
++            case 4:
++            case 20:
++            case 28: return FaceAcquiredInfo.INSUFFICIENT;
++            case 5: return FaceAcquiredInfo.NOT_DETECTED;
++            case 6: return FaceAcquiredInfo.TOO_FAR;
++            case 7: return FaceAcquiredInfo.TOO_CLOSE;
++            case 8: return FaceAcquiredInfo.FACE_TOO_LEFT;
++            case 9: return FaceAcquiredInfo.FACE_TOO_HIGH;
++            case 10: return FaceAcquiredInfo.FACE_TOO_RIGHT;
++            case 11: return FaceAcquiredInfo.FACE_TOO_LOW;
++            case 15:
++            case 17: return FaceAcquiredInfo.PAN_TOO_EXTREME;
++            case 16:
++            case 18: return FaceAcquiredInfo.TILT_TOO_EXTREME;
++            case 21:
++            case 23:
++            case 29: return FaceAcquiredInfo.FACE_OBSCURED;
++            case 22:
++            case 36: return FaceAcquiredInfo.POOR_GAZE;
++            case 30:
++            case 39: return FaceAcquiredInfo.TOO_DARK;
++            case 31: return FaceAcquiredInfo.TOO_BRIGHT;
++            case 33: return FaceAcquiredInfo.TOO_MUCH_MOTION;
++            case 35: return FaceAcquiredInfo.TOO_DIFFERENT;
++            case 37: return FaceAcquiredInfo.TOO_SIMILAR;
++            case 38: return FaceAcquiredInfo.GOOD;
++            default: return FaceAcquiredInfo.VENDOR;
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceCamera.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceCamera.java
+new file mode 100644
+--- /dev/null
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceCamera.java
+@@ -0,0 +1,169 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.face.hidl;
++
++import android.content.Context;
++import android.graphics.ImageFormat;
++import android.hardware.camera2.CameraCaptureSession;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraDevice;
++import android.hardware.camera2.CameraManager;
++import android.hardware.camera2.CaptureRequest;
++import android.media.Image;
++import android.media.ImageReader;
++import android.os.Handler;
++import android.util.Slog;
++import android.view.Surface;
++
++import java.util.ArrayList;
++import java.util.function.Consumer;
++
++/** A front-camera stream whose lifecycle is confined to the face operation handler. */
++final class HuaweiFaceCamera {
++    private static final String TAG = "HuaweiFaceCamera";
++    private final CameraManager mManager;
++    private final Handler mHandler;
++    private final Consumer<byte[]> mOnImage;
++    private final Runnable mOnError;
++    private final Runnable mOnReady;
++    private ImageReader mReader;
++    private CameraDevice mDevice;
++    private CameraCaptureSession mSession;
++    private int mGeneration;
++
++    HuaweiFaceCamera(Context context, Handler handler, Consumer<byte[]> onImage,
++            Runnable onReady, Runnable onError) {
++        mManager = context.getSystemService(CameraManager.class);
++        mHandler = handler;
++        mOnImage = onImage;
++        mOnReady = onReady;
++        mOnError = onError;
++    }
++
++    void start(Surface preview) {
++        stop();
++        final int generation = mGeneration;
++        try {
++            String front = null;
++            for (String id : mManager.getCameraIdList()) {
++                final CameraCharacteristics characteristics = mManager.getCameraCharacteristics(id);
++                if (Integer.valueOf(CameraCharacteristics.LENS_FACING_FRONT).equals(
++                        characteristics.get(CameraCharacteristics.LENS_FACING))) {
++                    front = id;
++                    break;
++                }
++            }
++            if (front == null) {
++                throw new IllegalStateException("No front camera");
++            }
++            mReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2);
++            final ImageReader reader = mReader;
++            reader.setOnImageAvailableListener(source -> {
++                if (generation != mGeneration) {
++                    return;
++                }
++                try (Image image = source.acquireLatestImage()) {
++                    if (image != null) {
++                        mOnImage.accept(HuaweiFaceImage.toNv21(image));
++                    }
++                } catch (RuntimeException e) {
++                    fail(generation, e);
++                }
++            }, mHandler);
++            mManager.openCamera(front, new CameraDevice.StateCallback() {
++                @Override
++                public void onOpened(CameraDevice camera) {
++                    if (generation != mGeneration) {
++                        camera.close();
++                        return;
++                    }
++                    mDevice = camera;
++                    configure(generation, camera, reader, preview);
++                }
++
++                @Override
++                public void onDisconnected(CameraDevice camera) {
++                    camera.close();
++                    fail(generation, new IllegalStateException("Front camera disconnected"));
++                }
++
++                @Override
++                public void onError(CameraDevice camera, int error) {
++                    camera.close();
++                    fail(generation, new IllegalStateException("Front camera error " + error));
++                }
++            }, mHandler);
++        } catch (Exception e) {
++            fail(generation, e);
++        }
++    }
++
++    private void configure(int generation, CameraDevice camera, ImageReader reader, Surface preview) {
++        try {
++            final ArrayList<Surface> outputs = new ArrayList<>();
++            outputs.add(reader.getSurface());
++            if (preview != null) {
++                if (!preview.isValid()) {
++                    throw new IllegalStateException("Enrollment preview surface is invalid");
++                }
++                outputs.add(preview);
++            }
++            camera.createCaptureSession(outputs, new CameraCaptureSession.StateCallback() {
++                @Override
++                public void onConfigured(CameraCaptureSession session) {
++                    if (generation != mGeneration) {
++                        session.close();
++                        return;
++                    }
++                    mSession = session;
++                    try {
++                        final CaptureRequest.Builder request = camera.createCaptureRequest(
++                                CameraDevice.TEMPLATE_PREVIEW);
++                        for (Surface output : outputs) {
++                            request.addTarget(output);
++                        }
++                        session.setRepeatingRequest(request.build(), null, mHandler);
++                        mOnReady.run();
++                    } catch (Exception e) {
++                        fail(generation, e);
++                    }
++                }
++
++                @Override
++                public void onConfigureFailed(CameraCaptureSession session) {
++                    session.close();
++                    fail(generation, new IllegalStateException("Front camera configure failed"));
++                }
++            }, mHandler);
++        } catch (Exception e) {
++            fail(generation, e);
++        }
++    }
++
++    private void fail(int generation, Exception error) {
++        if (generation != mGeneration) {
++            return;
++        }
++        Slog.e(TAG, "Face camera failed", error);
++        stop();
++        mOnError.run();
++    }
++
++    void stop() {
++        mGeneration++;
++        if (mSession != null) {
++            mSession.close();
++            mSession = null;
++        }
++        if (mDevice != null) {
++            mDevice.close();
++            mDevice = null;
++        }
++        if (mReader != null) {
++            mReader.close();
++            mReader = null;
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceHal.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceHal.java
+new file mode 100644
+--- /dev/null
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceHal.java
+@@ -0,0 +1,283 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.face.hidl;
++
++import android.os.Handler;
++import android.os.HwBinder;
++import android.os.HwBlob;
++import android.os.HwParcel;
++import android.os.IHwBinder;
++import android.os.IHwInterface;
++import android.os.RemoteException;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++
++/** Wire protocol of the Huawei Mate 50 face recognition HAL. */
++final class HuaweiFaceHal {
++    static final String DESCRIPTOR =
++            "vendor.huawei.hardware.biometrics.hwfacerecognize@2.0::IBiometricsFaceRecognize";
++    private static final String CALLBACK_DESCRIPTOR =
++            "vendor.huawei.hardware.biometrics.hwfacerecognize@2.0::IBiometricsFaceRecognizeClientCallback";
++    private static final String BASE_DESCRIPTOR = "android.hidl.base@1.0::IBase";
++    private final IHwBinder mBinder;
++
++    interface EventListener {
++        void onEvent(int event, int first, int second, int third);
++    }
++
++    private interface Writer {
++        void write(HwParcel request);
++    }
++
++    private interface Reader<T> {
++        T read(HwParcel reply);
++    }
++
++    HuaweiFaceHal(IHwBinder binder) {
++        mBinder = binder;
++    }
++
++    static HuaweiFaceHal connect() throws RemoteException {
++        final IHwBinder binder = HwBinder.getService(DESCRIPTOR, "default", false);
++        if (binder == null) {
++            throw new java.util.NoSuchElementException("Huawei face HAL unavailable");
++        }
++        return new HuaweiFaceHal(binder);
++    }
++
++    IHwBinder asBinder() {
++        return mBinder;
++    }
++
++    private <T> T transact(int code, Writer writer, Reader<T> reader) throws RemoteException {
++        final HwParcel request = new HwParcel();
++        final HwParcel reply = new HwParcel();
++        try {
++            request.writeInterfaceToken(DESCRIPTOR);
++            writer.write(request);
++            mBinder.transact(code, request, reply, 0);
++            reply.verifySuccess();
++            return reader.read(reply);
++        } finally {
++            request.releaseTemporaryStorage();
++            reply.release();
++        }
++    }
++
++    private int call(int code, Writer writer) throws RemoteException {
++        return transact(code, writer, HwParcel::readInt32);
++    }
++
++    private int call(int code) throws RemoteException {
++        return call(code, request -> {});
++    }
++
++    long setNotify(Callback callback) throws RemoteException {
++        return transact(1, request -> request.writeStrongBinder(callback), HwParcel::readInt64);
++    }
++
++    long preEnroll() throws RemoteException {
++        return transact(2, request -> {}, HwParcel::readInt64);
++    }
++
++    int enroll(byte[] hat, int userId) throws RemoteException {
++        if (hat.length != 69) {
++            throw new IllegalArgumentException("Huawei enroll requires a 69-byte HAT");
++        }
++        return call(3, request -> {
++            final HwBlob blob = new HwBlob(hat.length);
++            blob.putInt8Array(0, hat);
++            request.writeBuffer(blob);
++            request.writeInt32(userId);
++        });
++    }
++
++    int postEnroll() throws RemoteException {
++        return call(4);
++    }
++
++    int cancelEnroll() throws RemoteException {
++        return call(5);
++    }
++
++    int cancelAuthenticate() throws RemoteException {
++        return call(6);
++    }
++
++    int remove(int faceId, int userId) throws RemoteException {
++        return call(8, request -> {
++            request.writeInt32(faceId);
++            request.writeInt32(userId);
++        });
++    }
++
++    ArrayList<Integer> setActiveGroup(int userId) throws RemoteException {
++        return transact(9, request -> request.writeInt32(userId), HwParcel::readInt32Vector);
++    }
++
++    int authenticate(long operationId, int userId) throws RemoteException {
++        return call(10, request -> {
++            request.writeInt64(operationId);
++            request.writeInt32(userId);
++        });
++    }
++
++    int sendImage(byte[] nv21) throws RemoteException {
++        return call(11, request -> writeImage(request, nv21));
++    }
++
++    static void writeImage(HwParcel request, byte[] nv21) {
++        // Huawei's native client sends hidl_string(data, size), including arbitrary
++        // zero and non-UTF-8 bytes. HwParcel.writeString would change this data.
++        final HwBlob string = new HwBlob(16);
++        final HwBlob data = new HwBlob(Math.addExact(nv21.length, 1));
++        data.putInt8Array(0, nv21);
++        data.putInt8(nv21.length, (byte) 0);
++        string.putInt32(8, nv21.length);
++        string.putBool(12, false);
++        string.putBlob(0, data);
++        request.writeBuffer(string);
++    }
++
++    int init(String owner) throws RemoteException {
++        return call(12, request -> request.writeString(owner));
++    }
++
++    int cancelInit() throws RemoteException {
++        return call(13);
++    }
++
++    int release(String owner) throws RemoteException {
++        return call(14, request -> request.writeString(owner));
++    }
++
++    int setFlag(int flag) throws RemoteException {
++        return call(18, request -> request.writeInt32(flag));
++    }
++
++    int command(int command, ArrayList<Byte> data) throws RemoteException {
++        return call(21, request -> {
++            request.writeInt32(command);
++            request.writeInt8Vector(data);
++        });
++    }
++
++    /** Generated-HIDL-compatible callback, with events serialized on the operation handler. */
++    static final class Callback extends HwBinder implements IHwInterface {
++        private final Handler mHandler;
++        private final EventListener mListener;
++        private static final String[] HASHES = {
++                "5a82aa7274ee38babb42977fd89e4fdbdd5e57752ad64484ebf72dcb11b13af3",
++                "ec7fd79ed02dfa85bc499426adae3ebe23ef0524f3cd6957139324b83b18ca4c"
++        };
++
++        Callback(Handler handler, EventListener listener) {
++            mHandler = handler;
++            mListener = listener;
++        }
++
++        @Override
++        public IHwBinder asBinder() {
++            return this;
++        }
++
++        @Override
++        public boolean linkToDeath(IHwBinder.DeathRecipient recipient, long cookie) {
++            return true;
++        }
++
++        @Override
++        public boolean unlinkToDeath(IHwBinder.DeathRecipient recipient) {
++            return true;
++        }
++
++        @Override
++        public IHwInterface queryLocalInterface(String descriptor) {
++            return CALLBACK_DESCRIPTOR.equals(descriptor) ? this : null;
++        }
++
++        @Override
++        public void onTransact(int code, HwParcel request, HwParcel reply, int flags)
++                throws RemoteException {
++            final boolean oneWay = (flags & 1) != 0;
++            if (code >= 1 && code <= 8) {
++                if (!oneWay) {
++                    reply.writeStatus(Integer.MIN_VALUE);
++                    reply.send();
++                    return;
++                }
++                request.enforceInterface(CALLBACK_DESCRIPTOR);
++                final int first = request.readInt32();
++                final int second = code == 1 || code == 2 || code == 3 || code == 6
++                        ? request.readInt32() : 0;
++                final int third = code == 1 ? request.readInt32() : 0;
++                mHandler.post(() -> mListener.onEvent(code, first, second, third));
++                return;
++            }
++
++            if (code == 256462420 || code == 257120595) {
++                if (oneWay) {
++                    request.enforceInterface(BASE_DESCRIPTOR);
++                } else {
++                    reply.writeStatus(Integer.MIN_VALUE);
++                    reply.send();
++                }
++                return;
++            }
++            if (oneWay) {
++                return;
++            }
++            request.enforceInterface(BASE_DESCRIPTOR);
++            switch (code) {
++                case 256067662: // interfaceChain
++                    reply.writeStatus(0);
++                    reply.writeStringVector(new ArrayList<>(Arrays.asList(
++                            CALLBACK_DESCRIPTOR, BASE_DESCRIPTOR)));
++                    break;
++                case 256131655: // debug
++                    reply.writeStatus(0);
++                    request.readNativeHandle();
++                    request.readStringVector();
++                    break;
++                case 256136003: // interfaceDescriptor
++                    reply.writeStatus(0);
++                    reply.writeString(CALLBACK_DESCRIPTOR);
++                    break;
++                case 256398152: // getHashChain
++                    reply.writeStatus(0);
++                    final HwBlob header = new HwBlob(16);
++                    final HwBlob hashes = new HwBlob(32 * HASHES.length);
++                    for (int i = 0; i < HASHES.length; i++) {
++                        final byte[] hash = new byte[32];
++                        for (int j = 0; j < hash.length; j++) {
++                            hash[j] = (byte) Integer.parseInt(
++                                    HASHES[i].substring(j * 2, j * 2 + 2), 16);
++                        }
++                        hashes.putInt8Array(i * 32L, hash);
++                    }
++                    header.putInt32(8, HASHES.length);
++                    header.putBool(12, false);
++                    header.putBlob(0, hashes);
++                    reply.writeBuffer(header);
++                    break;
++                case 256921159: // ping
++                    reply.writeStatus(0);
++                    break;
++                case 257049926: // getDebugInfo
++                    reply.writeStatus(0);
++                    final HwBlob info = new HwBlob(24);
++                    info.putInt32(0, -1);
++                    info.putInt64(8, 0);
++                    info.putInt32(16, 0);
++                    reply.writeBuffer(info);
++                    break;
++                default:
++                    reply.writeStatus(Integer.MIN_VALUE);
++            }
++            reply.send();
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceImage.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceImage.java
+new file mode 100644
+--- /dev/null
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceImage.java
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.face.hidl;
++
++import android.graphics.ImageFormat;
++import android.graphics.Rect;
++import android.media.Image;
++
++import java.nio.ByteBuffer;
++
++/** Converts Camera2 YUV_420_888 frames to the NV21 layout consumed by Huawei's face HAL. */
++final class HuaweiFaceImage {
++    private HuaweiFaceImage() {}
++
++    static byte[] toNv21(Image image) {
++        if (image.getFormat() != ImageFormat.YUV_420_888) {
++            throw new IllegalArgumentException("Expected YUV_420_888");
++        }
++        final Rect crop = image.getCropRect();
++        final int width = crop.width();
++        final int height = crop.height();
++        if (crop.left < 0 || crop.top < 0 || crop.right > image.getWidth()
++                || crop.bottom > image.getHeight() || width <= 0 || height <= 0
++                || ((width | height | crop.left | crop.top) & 1) != 0) {
++            throw new IllegalArgumentException("Expected an even, in-bounds YUV crop");
++        }
++        final int lumaSize = Math.multiplyExact(width, height);
++        final byte[] output = new byte[Math.addExact(lumaSize, lumaSize / 2)];
++        final Image.Plane[] planes = image.getPlanes();
++        if (planes.length != 3) {
++            throw new IllegalArgumentException("Expected three YUV planes");
++        }
++        copy(planes[0], crop.left, crop.top, width, height, output, 0, 1);
++        copy(planes[2], crop.left / 2, crop.top / 2, width / 2, height / 2,
++                output, lumaSize, 2);
++        copy(planes[1], crop.left / 2, crop.top / 2, width / 2, height / 2,
++                output, lumaSize + 1, 2);
++        return output;
++    }
++
++    private static void copy(Image.Plane plane, int left, int top, int width, int height,
++            byte[] output, int offset, int step) {
++        final ByteBuffer input = plane.getBuffer().duplicate();
++        final int rowStride = plane.getRowStride();
++        final int pixelStride = plane.getPixelStride();
++        if (rowStride <= 0 || pixelStride <= 0
++                || ((long) left + width - 1) * pixelStride >= rowStride) {
++            throw new IllegalArgumentException("Invalid YUV plane stride");
++        }
++        final long start = input.position() + (long) top * rowStride + (long) left * pixelStride;
++        final long last = start + (long) (height - 1) * rowStride
++                + (long) (width - 1) * pixelStride;
++        if (start < input.position() || last >= input.limit()) {
++            throw new IllegalArgumentException("Truncated YUV plane");
++        }
++        for (int row = 0; row < height; row++) {
++            final int source = (int) (start + (long) row * rowStride);
++            if (step == 1 && pixelStride == 1) {
++                input.position(source);
++                input.get(output, offset, width);
++                offset += width;
++            } else {
++                for (int column = 0; column < width; column++) {
++                    output[offset] = input.get(source + column * pixelStride);
++                    offset += step;
++                }
++            }
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceLockout.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceLockout.java
+new file mode 100644
+--- /dev/null
++++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceLockout.java
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.face.hidl;
++
++import android.content.Context;
++import android.os.Environment;
++import android.os.FileUtils;
++import android.os.SystemClock;
++import android.provider.Settings;
++import android.util.AtomicFile;
++import android.util.Slog;
++
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.File;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.io.IOException;
++
++/** Per-user lockout counters complementing Huawei's TEE anti-brute-force gate. */
++final class HuaweiFaceLockout {
++    private static final int FORMAT = 0x48464c01;
++    private static final int PERMANENT_THRESHOLD = 20;
++    static final long TIMED_DURATION_MS = 30_000;
++    private final AtomicFile mFile;
++    private final int mBootCount;
++    private int mFailures;
++    private long mDeadline;
++
++    HuaweiFaceLockout(Context context, int userId) {
++        mFile = new AtomicFile(new File(Environment.getUserSystemDirectory(userId),
++                "huawei_face_lockout"), "huawei-face-lockout");
++        mBootCount = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT,
++                0);
++        boolean restartedLockout = false;
++        try (DataInputStream input = new DataInputStream(mFile.openRead())) {
++            if (input.readInt() != FORMAT) {
++                throw new IOException("Unknown Huawei face lockout format");
++            }
++            mFailures = input.readInt();
++            final int boot = input.readInt();
++            mDeadline = input.readLong();
++            if (mFailures < 0 || mFailures > PERMANENT_THRESHOLD || mDeadline < 0
++                    || input.read() != -1) {
++                throw new IOException("Invalid Huawei face lockout state");
++            }
++            if (boot != mBootCount && mDeadline != 0) {
++                mDeadline = SystemClock.elapsedRealtime() + TIMED_DURATION_MS;
++                restartedLockout = true;
++            }
++        } catch (FileNotFoundException e) {
++            if (mFile.getBaseFile().exists()) {
++                lockCorruptState(e);
++            }
++        } catch (IOException e) {
++            lockCorruptState(e);
++        }
++        if (restartedLockout) {
++            try {
++                save();
++            } catch (IOException e) {
++                lockCorruptState(e);
++            }
++        }
++    }
++
++    private void lockCorruptState(IOException error) {
++        Slog.e("HuaweiFaceLockout", "Cannot read face lockout state", error);
++        // A credential HAT accepted by the TEE can replace this state through reset().
++        mFailures = PERMANENT_THRESHOLD;
++        mDeadline = 0;
++    }
++
++    long duration() {
++        return mFailures >= PERMANENT_THRESHOLD ? Long.MAX_VALUE
++                : Math.max(0, mDeadline - SystemClock.elapsedRealtime());
++    }
++
++    void recordFailure() throws IOException {
++        mFailures = Math.min(PERMANENT_THRESHOLD, mFailures + 1);
++        if (mFailures % 5 == 0) {
++            mDeadline = SystemClock.elapsedRealtime() + TIMED_DURATION_MS;
++        }
++        save();
++    }
++
++    void recordVendorLockout(boolean permanent) throws IOException {
++        if (permanent) {
++            mFailures = PERMANENT_THRESHOLD;
++        } else {
++            mDeadline = SystemClock.elapsedRealtime() + TIMED_DURATION_MS;
++        }
++        save();
++    }
++
++    void reset() throws IOException {
++        mFailures = 0;
++        mDeadline = 0;
++        save();
++    }
++
++    private void save() throws IOException {
++        FileOutputStream stream = null;
++        try {
++            stream = mFile.startWrite();
++            if (FileUtils.setPermissions(stream.getFD(), 0600, -1, -1) != 0) {
++                throw new IOException("Cannot protect Huawei face lockout state");
++            }
++            final DataOutputStream output = new DataOutputStream(stream);
++            output.writeInt(FORMAT);
++            output.writeInt(mFailures);
++            output.writeInt(mBootCount);
++            output.writeLong(mDeadline);
++            output.flush();
++            mFile.finishWrite(stream);
++            stream = null;
++            // AtomicFile logs some commit failures, so verify the committed state.
++            try (DataInputStream input = new DataInputStream(mFile.openRead())) {
++                if (input.readInt() != FORMAT || input.readInt() != mFailures
++                        || input.readInt() != mBootCount || input.readLong() != mDeadline
++                        || input.read() != -1) {
++                    throw new IOException("Huawei face lockout commit did not persist");
++                }
++            }
++        } catch (IOException e) {
++            mFile.failWrite(stream);
++            throw e;
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/biometrics/sensors/fingerprint/aidl/AidlSession.java b/services/core/java/com/android/server/biometrics/sensors/fingerprint/aidl/AidlSession.java
+--- a/services/core/java/com/android/server/biometrics/sensors/fingerprint/aidl/AidlSession.java
++++ b/services/core/java/com/android/server/biometrics/sensors/fingerprint/aidl/AidlSession.java
+@@ -17,6 +17,8 @@
+ package com.android.server.biometrics.sensors.fingerprint.aidl;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.content.Context;
+ import android.hardware.biometrics.fingerprint.ISession;
+ import android.hardware.biometrics.fingerprint.V2_1.IBiometricsFingerprint;
+ 
+@@ -45,7 +47,12 @@
+ 
+     public AidlSession(@NonNull Supplier<IBiometricsFingerprint> session,
+             int userId, AidlResponseHandler aidlResponseHandler) {
+-        mSession = new HidlToAidlSessionAdapter(session, userId, aidlResponseHandler);
++        this(null, session, userId, aidlResponseHandler);
++    }
++
++    public AidlSession(@Nullable Context context, @NonNull Supplier<IBiometricsFingerprint> session,
++            int userId, AidlResponseHandler aidlResponseHandler) {
++        mSession = new HidlToAidlSessionAdapter(context, session, userId, aidlResponseHandler);
+         mHalInterfaceVersion = 0;
+         mUserId = userId;
+         mAidlResponseHandler = aidlResponseHandler;
+diff --git a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlCallbackConverter.java b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlCallbackConverter.java
+--- a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlCallbackConverter.java
++++ b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlCallbackConverter.java
+@@ -17,6 +17,7 @@
+ package com.android.server.biometrics.sensors.fingerprint.hidl;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
+ import android.hardware.biometrics.fingerprint.V2_2.IBiometricsFingerprintClientCallback;
+ 
+ import com.android.server.biometrics.HardwareAuthTokenUtils;
+@@ -32,13 +33,24 @@
+ public class HidlToAidlCallbackConverter extends IBiometricsFingerprintClientCallback.Stub {
+ 
+     final AidlResponseHandler mAidlResponseHandler;
++    @Nullable private final HuaweiUdfpsController mHuaweiUdfps;
+ 
+     public HidlToAidlCallbackConverter(@NonNull AidlResponseHandler aidlResponseHandler) {
++        this(aidlResponseHandler, null);
++    }
++
++    HidlToAidlCallbackConverter(@NonNull AidlResponseHandler aidlResponseHandler,
++            @Nullable HuaweiUdfpsController huaweiUdfps) {
+         mAidlResponseHandler = aidlResponseHandler;
++        mHuaweiUdfps = huaweiUdfps;
+     }
+ 
+     @Override
+     public void onEnrollResult(long deviceId, int fingerId, int groupId, int remaining) {
++        if (mHuaweiUdfps != null) {
++            if (remaining == 0) mHuaweiUdfps.endOperation();
++            else mHuaweiUdfps.endTouch();
++        }
+         mAidlResponseHandler.onEnrollmentProgress(fingerId, remaining);
+     }
+ 
+@@ -55,6 +67,10 @@
+     @Override
+     public void onAuthenticated(long deviceId, int fingerId, int groupId,
+             ArrayList<Byte> token) {
++        if (mHuaweiUdfps != null) {
++            if (fingerId != 0) mHuaweiUdfps.endOperation();
++            else mHuaweiUdfps.endTouch();
++        }
+         if (fingerId != 0) {
+             byte[] hardwareAuthToken = new byte[token.size()];
+             for (int i = 0; i < token.size(); i++) {
+@@ -69,6 +85,7 @@
+ 
+     @Override
+     public void onError(long deviceId, int error, int vendorCode) {
++        if (mHuaweiUdfps != null) mHuaweiUdfps.endOperation();
+         mAidlResponseHandler.onError(error, vendorCode);
+     }
+ 
+diff --git a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSensorAdapter.java b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSensorAdapter.java
+--- a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSensorAdapter.java
++++ b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSensorAdapter.java
+@@ -116,7 +116,7 @@
+                     @Override
+                     public void onHardwareUnavailable() {
+                         mDaemon = null;
+-                        mSession = null;
++                        closeSession();
+                         mCurrentUserId = UserHandle.USER_NULL;
+                     }
+                 } : aidlResponseHandlerCallback;
+@@ -125,7 +125,7 @@
+     @Override
+     public void serviceDied(long cookie) {
+         Slog.d(TAG, "Fingerprint HAL died.");
+-        mSession = null;
++        closeSession();
+         mDaemon = null;
+         mCurrentUserId = UserHandle.USER_NULL;
+         onBinderDied();
+@@ -176,11 +176,23 @@
+         return mLockoutTracker;
+     }
+ 
++    private synchronized void closeSession() {
++        if (mSession != null) {
++            try {
++                mSession.getSession().close();
++            } catch (RemoteException e) {
++                Slog.w(TAG, "Unable to close fingerprint session", e);
++            }
++            mSession = null;
++        }
++    }
++
+     private synchronized AidlSession getSession() {
+         if (mSession != null && mDaemon != null) {
+             return mSession;
+         } else {
+-            return mSession = new AidlSession(this::getIBiometricsFingerprint,
++            closeSession();
++            return mSession = new AidlSession(getContext(), this::getIBiometricsFingerprint,
+                     mCurrentUserId, getAidlResponseHandler());
+         }
+     }
+@@ -240,7 +252,7 @@
+                         getBiometricContext(),
+                         () -> {
+                             mCurrentUserId = UserHandle.USER_NULL;
+-                            mSession = null;
++                            closeSession();
+                         }) {
+                     @Override
+                     public void start(@NonNull ClientMonitorCallback callback) {
+@@ -295,7 +307,7 @@
+ 
+     @VisibleForTesting void handleUserChanged(int newUserId) {
+         Slog.d(TAG, "User changed. Current user for fingerprint sensor is " + newUserId);
+-        mSession = null;
++        closeSession();
+         mCurrentUserId = newUserId;
+     }
+ }
+diff --git a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSessionAdapter.java b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSessionAdapter.java
+--- a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSessionAdapter.java
++++ b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HidlToAidlSessionAdapter.java
+@@ -17,6 +17,8 @@
+ package com.android.server.biometrics.sensors.fingerprint.hidl;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.content.Context;
+ import android.hardware.biometrics.common.ICancellationSignal;
+ import android.hardware.biometrics.common.OperationContext;
+ import android.hardware.biometrics.fingerprint.ISession;
+@@ -49,12 +51,20 @@
+     @NonNull
+     private final Supplier<IBiometricsFingerprint> mSession;
+     private final int mUserId;
++    @Nullable private final HuaweiUdfpsController mHuaweiUdfps;
+     private HidlToAidlCallbackConverter mHidlToAidlCallbackConverter;
+ 
+     public HidlToAidlSessionAdapter(Supplier<IBiometricsFingerprint> session, int userId,
++            AidlResponseHandler aidlResponseHandler) {
++        this(null, session, userId, aidlResponseHandler);
++    }
++
++    public HidlToAidlSessionAdapter(@Nullable Context context,
++            Supplier<IBiometricsFingerprint> session, int userId,
+             AidlResponseHandler aidlResponseHandler) {
+         mSession = session;
+         mUserId = userId;
++        mHuaweiUdfps = HuaweiUdfpsController.create(context);
+         setCallback(aidlResponseHandler);
+     }
+ 
+@@ -77,21 +87,32 @@
+ 
+     @Override
+     public ICancellationSignal enroll(HardwareAuthToken hat) throws RemoteException {
+-        mSession.get().enroll(HardwareAuthTokenUtils.toByteArray(hat), mUserId,
+-                ENROLL_TIMEOUT_SEC);
+-        return new Cancellation();
++        if (mHuaweiUdfps != null) mHuaweiUdfps.beginOperation(true);
++        try {
++            checkHuaweiStartResult(mSession.get().enroll(HardwareAuthTokenUtils.toByteArray(hat),
++                    mUserId, ENROLL_TIMEOUT_SEC));
++            return new Cancellation();
++        } catch (RemoteException | RuntimeException e) {
++            if (mHuaweiUdfps != null) mHuaweiUdfps.endOperation();
++            throw e;
++        }
+     }
+ 
+     @Override
+     public ICancellationSignal authenticate(long operationId) throws RemoteException {
+-        mSession.get().authenticate(operationId, mUserId);
+-        return new Cancellation();
++        if (mHuaweiUdfps != null) mHuaweiUdfps.beginOperation(false);
++        try {
++            checkHuaweiStartResult(mSession.get().authenticate(operationId, mUserId));
++            return new Cancellation();
++        } catch (RemoteException | RuntimeException e) {
++            if (mHuaweiUdfps != null) mHuaweiUdfps.endOperation();
++            throw e;
++        }
+     }
+ 
+     @Override
+     public ICancellationSignal detectInteraction() throws RemoteException {
+-        mSession.get().authenticate(0, mUserId);
+-        return new Cancellation();
++        return authenticate(0);
+     }
+ 
+     @Override
+@@ -111,12 +132,20 @@
+     @Override
+     public void onPointerDown(int pointerId, int x, int y, float minor, float major)
+             throws RemoteException {
+-        UdfpsHelper.onFingerDown(mSession.get(), x, y, minor, major);
++        if (mHuaweiUdfps != null) {
++            mHuaweiUdfps.onPointerDown();
++        } else {
++            UdfpsHelper.onFingerDown(mSession.get(), x, y, minor, major);
++        }
+     }
+ 
+     @Override
+     public void onPointerUp(int pointerId) throws RemoteException {
+-        UdfpsHelper.onFingerUp(mSession.get());
++        if (mHuaweiUdfps != null) {
++            mHuaweiUdfps.endTouch();
++        } else {
++            UdfpsHelper.onFingerUp(mSession.get());
++        }
+     }
+ 
+     @Override
+@@ -140,12 +169,20 @@
+ 
+     @Override
+     public void close() throws RemoteException {
+-        Log.e(TAG, "close unsupported in HIDL");
++        if (mHuaweiUdfps != null) {
++            mHuaweiUdfps.close();
++        } else {
++            Log.e(TAG, "close unsupported in HIDL");
++        }
+     }
+ 
+     @Override
+     public void onUiReady() throws RemoteException {
+-        Log.e(TAG, "onUiReady unsupported in HIDL");
++        if (mHuaweiUdfps != null) {
++            mHuaweiUdfps.onUiReady();
++        } else {
++            Log.e(TAG, "onUiReady unsupported in HIDL");
++        }
+     }
+ 
+     @Override
+@@ -189,12 +226,20 @@
+ 
+     @Override
+     public void onPointerCancelWithContext(PointerContext context) throws RemoteException {
+-        Log.e(TAG, "onPointerCancelWithContext unsupported in HIDL");
++        if (mHuaweiUdfps != null) {
++            mHuaweiUdfps.endTouch();
++        } else {
++            Log.e(TAG, "onPointerCancelWithContext unsupported in HIDL");
++        }
+     }
+ 
+     @Override
+     public void setIgnoreDisplayTouches(boolean shouldIgnore) throws RemoteException {
+-        Log.e(TAG, "setIgnoreDisplayTouches unsupported in HIDL");
++        if (mHuaweiUdfps != null) {
++            if (shouldIgnore) mHuaweiUdfps.endTouch();
++        } else {
++            Log.e(TAG, "setIgnoreDisplayTouches unsupported in HIDL");
++        }
+     }
+ 
+     @Override
+@@ -222,7 +267,8 @@
+     }
+ 
+     private void setCallback(AidlResponseHandler aidlResponseHandler) {
+-        mHidlToAidlCallbackConverter = new HidlToAidlCallbackConverter(aidlResponseHandler);
++        mHidlToAidlCallbackConverter = new HidlToAidlCallbackConverter(aidlResponseHandler,
++                mHuaweiUdfps);
+         try {
+             if (mSession.get() != null) {
+                 long halId = mSession.get().setNotify(mHidlToAidlCallbackConverter);
+@@ -238,11 +284,18 @@
+         }
+     }
+ 
++    private void checkHuaweiStartResult(int result) throws RemoteException {
++        if (mHuaweiUdfps != null && result != 0) {
++            throw new RemoteException("Huawei fingerprint operation failed: " + result);
++        }
++    }
++
+     private class Cancellation extends ICancellationSignal.Stub {
+ 
+         Cancellation() {}
+         @Override
+         public void cancel() throws RemoteException {
++            if (mHuaweiUdfps != null) mHuaweiUdfps.endOperation();
+             try {
+                 mSession.get().cancel();
+             } catch (RemoteException e) {
+diff --git a/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HuaweiUdfpsController.java b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HuaweiUdfpsController.java
+new file mode 100644
+--- /dev/null
++++ b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HuaweiUdfpsController.java
+@@ -0,0 +1,412 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.fingerprint.hidl;
++
++import android.annotation.Nullable;
++import android.content.Context;
++import android.hardware.display.DisplayManager;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.HwBinder;
++import android.os.HwParcel;
++import android.os.IHwBinder;
++import android.os.Process;
++import android.os.RemoteException;
++import android.util.Slog;
++import android.view.Display;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++import java.util.NoSuchElementException;
++
++/** Huawei optical fingerprint illumination for devices using the 2.1 extension. */
++public final class HuaweiUdfpsController {
++    private static final String TAG = "HuaweiUdfpsController";
++    private static final String FINGERPRINT_DESCRIPTOR =
++            "vendor.huawei.hardware.biometrics.fingerprint@2.1::IExtBiometricsFingerprint";
++    private static final String DISPLAY_DESCRIPTOR =
++            "vendor.huawei.hardware.hwdisplay.displayengine@1.0::IDisplayEngineWrapper";
++    private static final int SEND_FINGERPRINT_COMMAND = 20;
++    private static final int SET_HARDWARE_EFFECT = 2;
++    private static final int GET_HARDWARE_EFFECT = 3;
++    private static final int COMMAND_CAPTURE = 52;
++    private static final int COMMAND_DISMISS = 62;
++    private static final int COMMAND_ENROLL_BRIGHTNESS = 906;
++    private static final int COMMAND_HIGHLIGHT_BRIGHTNESS = 909;
++    // The service maps logical panel component 9 to 14, and AMOLED component 15 to 19.
++    private static final int PANEL_FEATURE = 14;
++    private static final int PANEL_INFO_TAG = 69;
++    private static final int PANEL_INFO_SIZE = 396;
++    private static final int AMOLED_FEATURE = 19;
++    private static final int MODE_SCALING_UP = 20;
++    private static final int MODE_SCALING_DOWN = 21;
++    private static final int MODE_FINGERPRINT_BACKLIGHT = 118;
++    private static final long ILLUMINATION_TIMEOUT_MS = 1200;
++    private static final int MAX_RESTORE_ATTEMPTS = 3;
++
++    // All instances use this worker, including cleanup from an earlier user session.
++    private static final class Worker {
++        static final Handler HANDLER;
++        static {
++            HandlerThread thread = new HandlerThread("HuaweiUdfps",
++                    Process.THREAD_PRIORITY_FOREGROUND);
++            thread.start();
++            HANDLER = new Handler(thread.getLooper());
++        }
++    }
++
++    // Accessed only on the shared worker. A late old-session cleanup cannot affect a new owner.
++    private static HuaweiUdfpsController sIlluminatingController;
++
++    private final Context mContext;
++    private final Handler mHandler;
++    private final Object mLock = new Object();
++    // Guarded by mLock. Binder events invalidate queued capture work immediately.
++    private long mGeneration;
++    private boolean mClosed;
++    private boolean mOperationActive;
++    private boolean mEnrolling;
++    private boolean mPointerDown;
++    private boolean mUiReady;
++    // The remaining mutable fields are confined to mHandler.
++    private IHwBinder mFingerprintHal;
++    private IHwBinder mDisplayHal;
++    private long mFingerprintConnection;
++    private long mDisplayConnection;
++    private boolean mCaptureRequested;
++    private boolean mRestoreNeeded;
++    private long mIlluminationGeneration;
++    private Runnable mTimeout;
++    private Runnable mRestoreRetry;
++    private final IHwBinder.DeathRecipient mFingerprintDeath;
++    private final IHwBinder.DeathRecipient mDisplayDeath;
++
++    @Nullable
++    static HuaweiUdfpsController create(@Nullable Context context) {
++        if (context == null || !context.getResources().getBoolean(
++                com.android.internal.R.bool.config_huaweiUdfps)) {
++            return null;
++        }
++        return new HuaweiUdfpsController(context, Worker.HANDLER);
++    }
++
++    HuaweiUdfpsController(Context context, Handler handler) {
++        mContext = context;
++        mHandler = handler;
++        mFingerprintDeath = cookie -> mHandler.post(() -> onHalDied(true, cookie));
++        mDisplayDeath = cookie -> mHandler.post(() -> onHalDied(false, cookie));
++    }
++
++    void beginOperation(boolean enrolling) {
++        synchronized (mLock) {
++            if (mClosed) return;
++            mGeneration++;
++            mOperationActive = true;
++            mEnrolling = enrolling;
++            mPointerDown = false;
++            mUiReady = false;
++            long generation = mGeneration;
++            mHandler.post(() -> restoreThrough(generation));
++        }
++    }
++
++    void onPointerDown() {
++        synchronized (mLock) {
++            if (mClosed || !mOperationActive || mPointerDown) return;
++            mGeneration++;
++            mPointerDown = true;
++            mUiReady = false;
++        }
++    }
++
++    void onUiReady() {
++        synchronized (mLock) {
++            if (mClosed || !mOperationActive || !mPointerDown || mUiReady) return;
++            mUiReady = true;
++            long generation = mGeneration;
++            boolean enrolling = mEnrolling;
++            mHandler.post(() -> illuminateAndCapture(generation, enrolling));
++        }
++    }
++
++    void endTouch() {
++        synchronized (mLock) {
++            mGeneration++;
++            mPointerDown = false;
++            mUiReady = false;
++            long generation = mGeneration;
++            mHandler.post(() -> restoreThrough(generation));
++        }
++    }
++
++    void endOperation() {
++        synchronized (mLock) {
++            mOperationActive = false;
++            endTouch();
++        }
++    }
++
++    void close() {
++        synchronized (mLock) {
++            if (mClosed) return;
++            mClosed = true;
++            mOperationActive = false;
++            endTouch();
++            mHandler.post(this::releaseClosedSession);
++        }
++    }
++
++    private boolean isCurrent(long generation) {
++        synchronized (mLock) {
++            return !mClosed && mOperationActive && mPointerDown && mUiReady
++                    && mGeneration == generation;
++        }
++    }
++
++    private void illuminateAndCapture(long generation, boolean enrolling) {
++        if (!isCurrent(generation)) return;
++        try {
++            if (sIlluminatingController != null) {
++                sIlluminatingController.restoreIllumination();
++                if (sIlluminatingController != null) {
++                    throw new RemoteException("Previous illumination is awaiting restoration");
++                }
++            }
++            ensureFingerprintHal();
++            ensureDisplayHal();
++            byte[] info = getPanelInfo();
++            ByteBuffer panel = ByteBuffer.wrap(info).order(ByteOrder.LITTLE_ENDIAN);
++            int maximum = panel.getInt(20);
++            int minimum = panel.getInt(24);
++            if (minimum < 0 || maximum <= minimum) {
++                throw new IllegalStateException("Invalid panel brightness range");
++            }
++            int enrollBrightness = fingerprintCommand(COMMAND_ENROLL_BRIGHTNESS);
++            int highlightBrightness = fingerprintCommand(COMMAND_HIGHLIGHT_BRIGHTNESS);
++            if (enrollBrightness < minimum || enrollBrightness > maximum
++                    || highlightBrightness < 4 || highlightBrightness > 255) {
++                throw new IllegalStateException("Invalid fingerprint illumination brightness");
++            }
++            if (!isCurrent(generation)) return;
++            sIlluminatingController = this;
++            mRestoreNeeded = true;
++            mIlluminationGeneration = generation;
++            int brightness = enrollBrightness;
++            if (!enrolling) {
++                DisplayManager displays = mContext.getSystemService(DisplayManager.class);
++                float current = displays.getBrightness(Display.DEFAULT_DISPLAY);
++                if (!Float.isFinite(current)) {
++                    throw new IllegalStateException("Display brightness is unavailable");
++                }
++                int normalized = Math.max(4, Math.min(255, Math.round(current * 255)));
++                int digital = digitalBrightness(normalized, minimum, maximum);
++                setDisplayEffect(MODE_FINGERPRINT_BACKLIGHT,
++                        effectPayload(MODE_FINGERPRINT_BACKLIGHT, 1, enrollBrightness, digital));
++                brightness = digitalBrightness(highlightBrightness, minimum, maximum);
++            }
++            setDisplayEffect(MODE_SCALING_UP, effectPayload(MODE_SCALING_UP, brightness));
++            // SystemUI calls onUiReady after posting the illumination dot to SurfaceFlinger.
++            // Check again because pointer-up/cancel may arrive while a HAL transaction blocks.
++            if (!isCurrent(generation)) {
++                restoreIllumination();
++                return;
++            }
++            mCaptureRequested = true;
++            int result = fingerprintCommand(COMMAND_CAPTURE);
++            if (result < 0) throw new RemoteException("Fingerprint capture failed: " + result);
++            mTimeout = () -> endTouchIfCurrent(generation);
++            mHandler.postDelayed(mTimeout, ILLUMINATION_TIMEOUT_MS);
++        } catch (RemoteException | NoSuchElementException | IllegalStateException e) {
++            Slog.e(TAG, "Unable to start fingerprint illumination", e);
++            endTouchIfCurrent(generation);
++        }
++    }
++
++    private void endTouchIfCurrent(long generation) {
++        synchronized (mLock) {
++            if (mGeneration == generation) endTouch();
++        }
++    }
++
++    private static int digitalBrightness(int normalized, int minimum, int maximum) {
++        return (int) ((normalized - 4) / 251f * (maximum - minimum) + minimum);
++    }
++
++    private void restoreThrough(long generation) {
++        if (sIlluminatingController == this && mIlluminationGeneration > generation) return;
++        restoreIllumination();
++    }
++
++    private void restoreIllumination() {
++        restoreIllumination(0);
++    }
++
++    private void restoreIllumination(int attempt) {
++        if (mTimeout != null) {
++            mHandler.removeCallbacks(mTimeout);
++            mTimeout = null;
++        }
++        if (mRestoreRetry != null) {
++            mHandler.removeCallbacks(mRestoreRetry);
++            mRestoreRetry = null;
++        }
++        if (sIlluminatingController != this) {
++            releaseClosedSession();
++            return;
++        }
++        if (mCaptureRequested) {
++            try {
++                ensureFingerprintHal();
++                int result = fingerprintCommand(COMMAND_DISMISS);
++                if (result < 0) throw new RemoteException("Fingerprint dismiss failed: " + result);
++                mCaptureRequested = false;
++            } catch (RemoteException | NoSuchElementException | IllegalStateException e) {
++                Slog.w(TAG, "Unable to dismiss fingerprint capture", e);
++            }
++        }
++        if (mRestoreNeeded) {
++            try {
++                ensureDisplayHal();
++                // The stock scaling-down processor emits an empty byte vector.
++                setDisplayEffect(MODE_SCALING_DOWN, new byte[0]);
++                mRestoreNeeded = false;
++            } catch (RemoteException | NoSuchElementException | IllegalStateException e) {
++                Slog.e(TAG, "Unable to restore fingerprint display mode", e);
++            }
++        }
++        if (mCaptureRequested || mRestoreNeeded) {
++            if (attempt + 1 < MAX_RESTORE_ATTEMPTS) {
++                long generation = mIlluminationGeneration;
++                mRestoreRetry = () -> {
++                    if (sIlluminatingController == this
++                            && mIlluminationGeneration == generation) {
++                        restoreIllumination(attempt + 1);
++                    }
++                };
++                mHandler.postDelayed(mRestoreRetry, 250);
++            }
++            return;
++        }
++        sIlluminatingController = null;
++        releaseClosedSession();
++    }
++
++    private void releaseClosedSession() {
++        synchronized (mLock) {
++            if (!mClosed || mRestoreNeeded || mCaptureRequested) return;
++        }
++        if (mFingerprintHal != null) {
++            mFingerprintHal.unlinkToDeath(mFingerprintDeath);
++            mFingerprintHal = null;
++            mFingerprintConnection++;
++        }
++        if (mDisplayHal != null) {
++            mDisplayHal.unlinkToDeath(mDisplayDeath);
++            mDisplayHal = null;
++            mDisplayConnection++;
++        }
++    }
++
++    private void onHalDied(boolean fingerprint, long cookie) {
++        if (fingerprint) {
++            if (cookie != mFingerprintConnection || mFingerprintHal == null) return;
++            mFingerprintHal = null;
++            mCaptureRequested = false;
++        } else {
++            if (cookie != mDisplayConnection || mDisplayHal == null) return;
++            mDisplayHal = null;
++        }
++        Slog.w(TAG, "Huawei fingerprint or display HAL died");
++        endOperation();
++    }
++
++    private void ensureFingerprintHal() throws RemoteException {
++        if (mFingerprintHal != null) return;
++        IHwBinder binder = HwBinder.getService(FINGERPRINT_DESCRIPTOR, "default");
++        if (binder == null || !binder.linkToDeath(mFingerprintDeath, ++mFingerprintConnection)) {
++            throw new RemoteException("Huawei fingerprint extension is unavailable");
++        }
++        mFingerprintHal = binder;
++    }
++
++    private void ensureDisplayHal() throws RemoteException {
++        if (mDisplayHal != null) return;
++        IHwBinder binder = HwBinder.getService(DISPLAY_DESCRIPTOR, "default");
++        if (binder == null || !binder.linkToDeath(mDisplayDeath, ++mDisplayConnection)) {
++            throw new RemoteException("Huawei display extension is unavailable");
++        }
++        mDisplayHal = binder;
++    }
++
++    private int fingerprintCommand(int command) throws RemoteException {
++        HwParcel request = new HwParcel();
++        HwParcel reply = new HwParcel();
++        try {
++            request.writeInterfaceToken(FINGERPRINT_DESCRIPTOR);
++            request.writeInt32(command);
++            mFingerprintHal.transact(SEND_FINGERPRINT_COMMAND, request, reply, 0);
++            reply.verifySuccess();
++            return reply.readInt32();
++        } finally {
++            request.releaseTemporaryStorage();
++            reply.release();
++        }
++    }
++
++    private byte[] getPanelInfo() throws RemoteException {
++        HwParcel request = new HwParcel();
++        HwParcel reply = new HwParcel();
++        try {
++            request.writeInterfaceToken(DISPLAY_DESCRIPTOR);
++            request.writeInt32(PANEL_FEATURE);
++            request.writeInt32(PANEL_INFO_TAG);
++            request.writeInt32(PANEL_INFO_SIZE);
++            mDisplayHal.transact(GET_HARDWARE_EFFECT, request, reply, 0);
++            reply.verifySuccess();
++            int result = reply.readInt32();
++            ArrayList<Byte> data = reply.readInt8Vector();
++            if (result != 0 || data.size() != PANEL_INFO_SIZE) {
++                throw new RemoteException("Huawei panel information is unavailable: " + result);
++            }
++            byte[] bytes = new byte[data.size()];
++            for (int i = 0; i < bytes.length; i++) bytes[i] = data.get(i);
++            return bytes;
++        } finally {
++            request.releaseTemporaryStorage();
++            reply.release();
++        }
++    }
++
++    private void setDisplayEffect(int mode, byte[] data) throws RemoteException {
++        HwParcel request = new HwParcel();
++        HwParcel reply = new HwParcel();
++        try {
++            request.writeInterfaceToken(DISPLAY_DESCRIPTOR);
++            request.writeInt32(AMOLED_FEATURE);
++            request.writeInt32(mode);
++            ArrayList<Byte> payload = new ArrayList<>(data.length);
++            for (byte value : data) payload.add(value);
++            request.writeInt8Vector(payload);
++            mDisplayHal.transact(SET_HARDWARE_EFFECT, request, reply, 0);
++            reply.verifySuccess();
++            int result = reply.readInt32();
++            if (result != 0) throw new RemoteException("Display mode " + mode + ": " + result);
++        } finally {
++            request.releaseTemporaryStorage();
++            reply.release();
++        }
++    }
++
++    private static byte[] effectPayload(int mode, int... values) {
++        int size = values.length * Integer.BYTES;
++        ByteBuffer buffer = ByteBuffer.allocate(16 + size).order(ByteOrder.LITTLE_ENDIAN);
++        buffer.putInt(1);
++        buffer.putInt(mode);
++        buffer.putLong(size);
++        for (int value : values) buffer.putInt(value);
++        return buffer.array();
++    }
++}
