@@ -9,7 +9,7 @@ case "$BOOT_ID" in
     ""|*[!a-zA-Z0-9._-]*) BOOT_ID=unknown-$$ ;;
 esac
 LOG_DIR=$LOG_ROOT/$BOOT_ID
-CAPTURE_FILES="boot.txt init-ramdisk.log runtime-fdt.dtb module-load.log adsp-init.log hardware-readiness.log recovery-start.log recovery-start-state.log debug-reboot.log usb-init.log aptouch.log input-devices.log loaded-modules.log hardware-state.log dmesg.log mounts.log twrp-recovery.log logcat.log collector.log"
+CAPTURE_FILES="boot.txt runtime-unpack.log init-ramdisk.log runtime-fdt.dtb module-load.log adsp-init.log hardware-readiness.log recovery-start.log recovery-start-state.log debug-reboot.log usb-init.log aptouch.log input-devices.log loaded-modules.log hardware-state.log dmesg.log mounts.log twrp-recovery.log logcat.log collector.log"
 mkdir -p "$FALLBACK_DIR"
 
 copy_fallback() {

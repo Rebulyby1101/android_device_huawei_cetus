@@ -15,14 +15,14 @@ on fs
 on property:ro.crypto.state=encrypted && property:ro.crypto.type=file
     install_keyring
 
-on property:ro.crypto.state=encrypted && property:ro.crypto.type=file && property:hwservicemanager.ready=true
+on property:ro.crypto.state=encrypted && property:ro.crypto.type=file && property:hwservicemanager.ready=true && property:sys.cetus.runtime.ready=1
     start cetus-qseecomd
 
-on property:vendor.sys.listeners.registered=true && property:hwservicemanager.ready=true
+on property:vendor.sys.listeners.registered=true && property:hwservicemanager.ready=true && property:sys.cetus.runtime.ready=1
     start cetus-keymaster
     start cetus-gatekeeper
 
-on property:vendor.sys.listeners.registered=true && property:init.svc.servicemanager=running
+on property:vendor.sys.listeners.registered=true && property:init.svc.servicemanager=running && property:sys.cetus.runtime.ready=1
     start cetus-keymint
 
 on property:twrp.all.users.decrypted=true

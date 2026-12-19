@@ -4,6 +4,8 @@ import /init.recovery.cetus.crypto.rc
 on early-init
     # Start persistent capture before the module loader can stall.
     start cetus-log-capture
+    # Verify and unpack the inner XZ payload before hardware or crypto services.
+    exec_start cetus-runtime-unpack
     # Match the factory firmware loader before modules request firmware.
     write /proc/sys/kernel/firmware_config/force_sysfs_fallback 1
     # The touch, power-key, battery, thermal and USB drivers must be present
@@ -64,6 +66,15 @@ on boot
 service recovery /system/bin/sh /system/bin/cetus-recovery-start
     override
     socket recovery stream 422 system system
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg
+
+service cetus-runtime-unpack /sbin/busybox sh /system/bin/cetus-runtime-unpack
+    class core
+    user root
+    group root log
+    oneshot
+    disabled
     seclabel u:r:recovery:s0
     stdio_to_kmsg
 

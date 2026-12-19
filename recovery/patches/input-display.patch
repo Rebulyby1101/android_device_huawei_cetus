@@ -1,0 +1,1320 @@
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index b5e5a14..fb22a3d 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -116,6 +116,15 @@ struct ev {
+     char deviceName[64];
+
+     int ignored;
++    bool legacy_packed_position;
++    bool protocol_a;
++    bool ignore_mt_touch_major_zero;
++    int down_x, down_y;
++    int discard;
++    int last_virtual_key;
++    int last_was_syn_report;
++    int touch_release_on_next_syn_report;
++    bool use_tracking_id_negative_as_touch_release;
+
+     struct position p, mt_p;
+     int down;
+@@ -219,6 +228,15 @@ static int vk_init(struct ev *e)
+     int i;
+
+     e->vk_count = 0;
++    e->ignored = 0;
++    e->down_x = e->down_y = -1;
++    e->discard = 0;
++    e->last_virtual_key = 0;
++    e->last_was_syn_report = 0;
++    e->touch_release_on_next_syn_report = 0;
++    e->use_tracking_id_negative_as_touch_release = false;
++    e->p = {};
++    e->mt_p = {};
+
+     len = strlen(vk_path);
+     len = ioctl(e->fd->fd, EVIOCGNAME(sizeof(e->deviceName)), e->deviceName);
+@@ -298,8 +316,37 @@ static int vk_init(struct ev *e)
+     printf("EV: ST minX: %d  maxX: %d  minY: %d  maxY: %d\n", e->p.xi.minimum, e->p.xi.maximum, e->p.yi.minimum, e->p.yi.maximum);
+ #endif
+
+-    ioctl(e->fd->fd, EVIOCGABS(ABS_MT_POSITION_X), &e->mt_p.xi);
+-    ioctl(e->fd->fd, EVIOCGABS(ABS_MT_POSITION_Y), &e->mt_p.yi);
++    unsigned char abs_bits[ABS_MAX / 8 + 1] = {};
++    ioctl(e->fd->fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits);
++    // EVIOCGABS can return zeroed data for axes the device does not support.
++    const bool has_mt_x = (abs_bits[ABS_MT_POSITION_X / 8] &
++        (1U << (ABS_MT_POSITION_X % 8))) != 0;
++    const bool has_mt_y = (abs_bits[ABS_MT_POSITION_Y / 8] &
++        (1U << (ABS_MT_POSITION_Y % 8))) != 0;
++    if (has_mt_x)
++        ioctl(e->fd->fd, EVIOCGABS(ABS_MT_POSITION_X), &e->mt_p.xi);
++    if (has_mt_y)
++        ioctl(e->fd->fd, EVIOCGABS(ABS_MT_POSITION_Y), &e->mt_p.yi);
++    // Huawei THP uses 0x2a for timestamp seconds alongside standard MT axes.
++    e->legacy_packed_position =
++        (abs_bits[ABS_MT_POSITION / 8] & (1U << (ABS_MT_POSITION % 8))) != 0 &&
++        !has_mt_x && !has_mt_y;
++    e->protocol_a = has_mt_x && has_mt_y &&
++        (abs_bits[ABS_MT_SLOT / 8] & (1U << (ABS_MT_SLOT % 8))) == 0;
++    struct input_absinfo touch_major = {};
++    unsigned char key_bits[KEY_MAX / 8 + 1] = {};
++    const bool has_btn_touch =
++        ioctl(e->fd->fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) >= 0 &&
++        (key_bits[BTN_TOUCH / 8] & (1U << (BTN_TOUCH % 8))) != 0;
++    // The wrapper has a binary MAJOR range and reports release in an empty frame.
++    e->ignore_mt_touch_major_zero =
++        strcmp(e->deviceName, "input_mt_wrapper") == 0 && e->protocol_a && has_btn_touch &&
++        (abs_bits[ABS_MT_TOUCH_MAJOR / 8] & (1U << (ABS_MT_TOUCH_MAJOR % 8))) != 0 &&
++        ioctl(e->fd->fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &touch_major) == 0 &&
++        touch_major.minimum == 0 && touch_major.maximum == 1;
++    if (strcmp(e->deviceName, "input_mt_wrapper") == 0)
++        LOGI("THP input capabilities: protocol_a=%d packed=%d major_zero=%d\n",
++             e->protocol_a, e->legacy_packed_position, e->ignore_mt_touch_major_zero);
+     e->mt_p.synced = 0;
+ #ifdef _EVENT_LOGGING
+     printf("EV: MT minX: %d  maxX: %d  minY: %d  maxY: %d\n", e->mt_p.xi.minimum, e->mt_p.xi.maximum, e->mt_p.yi.minimum, e->mt_p.yi.maximum);
+@@ -472,12 +519,6 @@ static int vk_tp_to_screen(struct position *p, int *x, int *y)
+ /* Returns non-zero when the event should be consumed */
+ static int vk_modify(struct ev *e, struct input_event *ev)
+ {
+-    static int downX = -1, downY = -1;
+-    static int discard = 0;
+-    static int last_virt_key = 0;
+-    static int lastWasSynReport = 0;
+-    static int touchReleaseOnNextSynReport = 0;
+-	static int use_tracking_id_negative_as_touch_release = 0; // On some devices, type: 3  code: 39  value: -1, aka EV_ABS ABS_MT_TRACKING_ID -1 indicates a true touch release
+     int i;
+     int x, y;
+
+@@ -523,13 +564,15 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             break;
+
+         case ABS_MT_POSITION: //2a
++            if (!e->legacy_packed_position)
++                return 1;
+             e->mt_p.synced = 0x03;
+             if (ev->value == (1 << 31))
+             {
+ #ifndef TW_IGNORE_MT_POSITION_0
+                 e->mt_p.x = 0;
+                 e->mt_p.y = 0;
+-                lastWasSynReport = 1;
++                e->last_was_syn_report = 1;
+ #endif
+ #ifdef _EVENT_LOGGING
+ #ifndef TW_IGNORE_MT_POSITION_0
+@@ -541,7 +584,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             }
+             else
+             {
+-                lastWasSynReport = 0;
++                e->last_was_syn_report = 0;
+                 e->mt_p.x = (ev->value & 0x7FFF0000) >> 16;
+                 e->mt_p.y = (ev->value & 0xFFFF);
+ #ifdef _EVENT_LOGGING
+@@ -551,13 +594,13 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             break;
+
+         case ABS_MT_TOUCH_MAJOR: //30
+-            if (ev->value == 0)
++            if (ev->value == 0 && !e->ignore_mt_touch_major_zero)
+             {
+ #ifndef TW_IGNORE_MAJOR_AXIS_0
+                 // We're in a touch release, although some devices will still send positions as well
+                 e->mt_p.x = 0;
+                 e->mt_p.y = 0;
+-                touchReleaseOnNextSynReport = 1;
++                e->touch_release_on_next_syn_report = 1;
+ #endif
+             }
+ #ifdef _EVENT_LOGGING
+@@ -571,7 +614,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+                 // We're in a touch release, although some devices will still send positions as well
+                 e->mt_p.x = 0;
+                 e->mt_p.y = 0;
+-                touchReleaseOnNextSynReport = 1;
++                e->touch_release_on_next_syn_report = 1;
+             }
+ #ifdef _EVENT_LOGGING
+             printf("EV: %s => EV_ABS  ABS_MT_PRESSURE  %d\n", e->deviceName, ev->value);
+@@ -622,10 +665,12 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             if (ev->value < 0) {
+                 e->mt_p.x = 0;
+                 e->mt_p.y = 0;
+-                touchReleaseOnNextSynReport = 2;
+-                use_tracking_id_negative_as_touch_release = 1;
++                // Protocol A still reports release with an empty frame after
++                // this contact. A negative ID must not latch type-B behavior.
++                e->touch_release_on_next_syn_report = e->protocol_a ? 1 : 2;
++                e->use_tracking_id_negative_as_touch_release = !e->protocol_a;
+ #ifdef _EVENT_LOGGING
+-                if (use_tracking_id_negative_as_touch_release)
++                if (e->use_tracking_id_negative_as_touch_release)
+                     printf("using ABS_MT_TRACKING_ID value -1 to indicate touch releases\n");
+ #endif
+             }
+@@ -668,7 +713,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+
+         if (ev->code != ABS_MT_POSITION)
+         {
+-            lastWasSynReport = 0;
++            e->last_was_syn_report = 0;
+             return 1;
+         }
+     }
+@@ -676,7 +721,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+     // Check if we should ignore the message
+     if (ev->code != ABS_MT_POSITION && (ev->type != EV_SYN || (ev->code != SYN_REPORT && ev->code != SYN_MT_REPORT)))
+     {
+-        lastWasSynReport = 0;
++        e->last_was_syn_report = 0;
+         return 0;
+     }
+
+@@ -687,36 +732,41 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+         printf("EV: %s => EV_SYN  SYN_MT_REPORT\n", e->deviceName);
+ #endif
+
+-    // Discard the MT versions
+-    if (ev->code == SYN_MT_REPORT)      return 0;
++    // Protocol-A separators carry no user action. Forwarding an empty frame
++    // makes the GUI unblank the screen because SYN_MT_REPORT has a nonzero code.
++    if (ev->type == EV_SYN && ev->code == SYN_MT_REPORT)
++        return 1;
+
+-    if (((lastWasSynReport == 1 || touchReleaseOnNextSynReport == 1) && !use_tracking_id_negative_as_touch_release) || (use_tracking_id_negative_as_touch_release && touchReleaseOnNextSynReport == 2))
++    if (((e->last_was_syn_report == 1 || e->touch_release_on_next_syn_report == 1) && !e->use_tracking_id_negative_as_touch_release) || (e->use_tracking_id_negative_as_touch_release && e->touch_release_on_next_syn_report == 2))
+     {
+         // Reset the value
+-        touchReleaseOnNextSynReport = 0;
++        e->touch_release_on_next_syn_report = 0;
++        // Key-only input devices and orphan sync frames cannot release a touch.
++        if (e->down_x == -1 && !e->discard)
++            return 1;
+
+         // We are a finger-up state
+-        if (!discard)
++        if (!e->discard)
+         {
+             // Report the key up
+             ev->type = EV_ABS;
+             ev->code = 0;
+-            ev->value = (downX << 16) | downY;
++            ev->value = (e->down_x << 16) | e->down_y;
+         }
+-        downX = -1;
+-        downY = -1;
+-        if (discard)
++        e->down_x = -1;
++        e->down_y = -1;
++        if (e->discard)
+         {
+-            discard = 0;
++            e->discard = 0;
+
+             // Send the keyUp event
+             ev->type = EV_KEY;
+-            ev->code = last_virt_key;
++            ev->code = e->last_virtual_key;
+             ev->value = 0;
+         }
+         return 0;
+     }
+-    lastWasSynReport = 1;
++    e->last_was_syn_report = 1;
+
+     // Retrieve where the x,y position is
+     if (e->p.synced & 0x03)
+@@ -762,7 +812,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+         return 1;
+
+     // On first touch, see if we're at a virtual key
+-    if (downX == -1)
++    if (e->down_x == -1)
+     {
+         // Attempt mapping to virtual key
+         for (i = 0; i < e->vk_count; ++i)
+@@ -776,7 +826,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+                 ev->code = e->vks[i].scancode;
+                 ev->value = 1;
+
+-                last_virt_key = e->vks[i].scancode;
++                e->last_virtual_key = e->vks[i].scancode;
+
+ #ifndef TW_NO_HAPTICS
+                 vibrate(VIBRATOR_TIME_MS);
+@@ -784,22 +834,22 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+
+                 // Mark that all further movement until lift is discard,
+                 // and make sure we don't come back into this area
+-                discard = 1;
+-                downX = 0;
++                e->discard = 1;
++                e->down_x = 0;
+                 return 0;
+             }
+         }
+     }
+
+     // If we were originally a button press, discard this event
+-    if (discard)
++    if (e->discard)
+     {
+         return 1;
+     }
+
+     // Record where we started the touch for deciding if this is a key or a scroll
+-    downX = x;
+-    downY = y;
++    e->down_x = x;
++    e->down_y = y;
+
+     ev->type = EV_ABS;
+     ev->code = 1;
+diff --git a/minuitwrp/graphics.cpp b/minuitwrp/graphics.cpp
+index b8b4542..eba8894 100644
+--- a/minuitwrp/graphics.cpp
++++ b/minuitwrp/graphics.cpp
+@@ -341,7 +341,11 @@ unsigned int gr_get_height(gr_surface surface) {
+ }
+
+ void gr_flip() {
+-    gr_draw = gr_backend->flip(gr_backend);
++    GRSurface* next_draw = gr_backend->flip(gr_backend);
++    // A failed presentation must keep the existing drawing surface usable.
++    if (!next_draw)
++        return;
++    gr_draw = next_draw;
+     // On double buffered back ends, when we flip, we need to tell
+     // pixel flinger to draw to the other buffer
+     gr_mem_surface.data = (GGLubyte*)gr_draw->data;
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index a02613f..8624d19 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -49,6 +49,7 @@ static drmModeCrtc *main_monitor_crtc;
+ static drmModeConnector *main_monitor_connector;
+
+ static int drm_fd = -1;
++static bool drm_is_blank = false;
+
+ static void drm_disable_crtc(int drm_fd, drmModeCrtc *crtc) {
+     if (crtc) {
+@@ -77,6 +78,7 @@ static void drm_enable_crtc(int drm_fd, drmModeCrtc *crtc,
+ }
+
+ static void drm_blank(minui_backend* backend __unused, bool blank) {
++    drm_is_blank = blank;
+     if (blank)
+         drm_disable_crtc(drm_fd, main_monitor_crtc);
+     else
+@@ -491,6 +493,10 @@ static void page_flip_complete(__unused int fd,
+ }
+
+ static GRSurface* drm_flip(minui_backend* backend __unused) {
++    // GUI commands can request rendering while the CRTC is disabled.
++    if (drm_is_blank)
++        return draw_buf;
++
+     bool ongoing_flip = true;
+     memcpy(drm_surfaces[current_buffer]->base.data,
+             draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+diff --git a/minuitwrp/tests/events_protocol_a_test.py b/minuitwrp/tests/events_protocol_a_test.py
+new file mode 100644
+--- /dev/null
++++ b/minuitwrp/tests/events_protocol_a_test.py
+@@ -0,0 +1,454 @@
++#!/usr/bin/env python3
++"""Replay protocol-A regressions against the actual minuitwrp parser on a host.
++
++Models Linux evdev capability bitmaps and successful zeroed EVIOCGABS replies
++for unadvertised axes, then compiles a small temporary host executable.
++The recovery image and attached devices are unused. Pass --emit-only to inspect
++its generated source, or --baseline to check the repository HEAD implementation.
++"""
++
++import argparse
++import hashlib
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++
++
++PREAMBLE = r"""
++#include <linux/input.h>
++#include <sys/ioctl.h>
++#include <sys/poll.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++#include <map>
++#define LOGI(...) ((void)0)
++#define LOGE(...) ((void)0)
++#define TW_NO_HAPTICS
++int gr_fb_width() { return 1224; }
++int gr_fb_height() { return 2700; }
++static std::string fixture_name;
++static std::map<int, input_absinfo> fixture_axes;
++static bool fixture_btn_touch = true;
++static int fixture_ioctl(int, unsigned long request, void *value) {
++    if (request == EVIOCGNAME(64)) {
++        std::snprintf(static_cast<char *>(value), 64, "%s", fixture_name.c_str());
++        return fixture_name.size() + 1;
++    }
++    if (request == EVIOCGBIT(EV_KEY, _IOC_SIZE(request))) {
++        const auto length = std::min<size_t>(_IOC_SIZE(request), KEY_MAX / 8 + 1);
++        auto bits = static_cast<unsigned char *>(value);
++        std::memset(bits, 0, length);
++        if (fixture_btn_touch && BTN_TOUCH / 8 < length)
++            bits[BTN_TOUCH / 8] |= 1U << (BTN_TOUCH % 8);
++        return length;
++    }
++    if (request == EVIOCGBIT(EV_ABS, _IOC_SIZE(request))) {
++        const auto length = std::min<size_t>(_IOC_SIZE(request), ABS_MAX / 8 + 1);
++        auto bits = static_cast<unsigned char *>(value);
++        std::memset(bits, 0, length);
++        for (const auto& axis : fixture_axes) {
++            if (static_cast<size_t>(axis.first / 8) < length)
++                bits[axis.first / 8] |= 1U << (axis.first % 8);
++        }
++        return length;
++    }
++    for (int code = 0; code <= ABS_MAX; ++code) {
++        if (request == EVIOCGABS(code)) {
++            // evdev can return zero absinfo even if the capability bit is clear.
++            auto info = static_cast<input_absinfo *>(value);
++            *info = {};
++            auto axis = fixture_axes.find(code);
++            if (axis != fixture_axes.end())
++                *info = axis->second;
++            return 0;
++        }
++    }
++    return -1;
++}
++static int fixture_open(const char *, int) { return -1; }
++#define ioctl fixture_ioctl
++#define open fixture_open
++"""
++
++FIXTURES = r"""
++static void axis(int code, int maximum) {
++    input_absinfo info = {};
++    info.maximum = maximum;
++    fixture_axes[code] = info;
++}
++static void initialize(ev& device, pollfd& fd, const char *name,
++                       bool mt = true, bool slots = false, bool packed = true) {
++    fixture_name = name;
++    fixture_btn_touch = mt || packed;
++    fixture_axes.clear();
++    if (mt) {
++        axis(ABS_MT_POSITION_X, 1223);
++        axis(ABS_MT_POSITION_Y, 2699);
++        axis(ABS_MT_TOUCH_MAJOR, 1);
++        axis(ABS_MT_TOUCH_MINOR, 1);
++        axis(ABS_MT_TRACKING_ID, 9);
++        axis(ABS_MT_PRESSURE, 255);
++        axis(ABS_MT_ORIENTATION, 1);
++        axis(ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
++        axis(ABS_MT_BLOB_ID, 9);
++    }
++    if (slots)
++        axis(ABS_MT_SLOT, 9);
++    if (packed) {
++        axis(ABS_MT_POSITION, mt ? INT_MAX : -1);
++        if (mt) {
++            axis(0x29, INT_MAX);
++            axis(0x2b, 999999);
++        }
++    }
++    device.fd = &fd;
++    assert(vk_init(&device) == 0);
++}
++using Events = std::vector<input_event>;
++static int feed(ev& device, Events& output, int type, int code, int value) {
++    input_event event = {};
++    event.type = type;
++    event.code = code;
++    event.value = value;
++    int consumed = vk_modify(&device, &event);
++    if (consumed == 0 && event.type == EV_ABS)
++        output.push_back(event);
++    return consumed;
++}
++static void timestamp(ev& device, Events& output) {
++    feed(device, output, EV_ABS, 0x29, 1000);
++    feed(device, output, EV_ABS, 0x2a, 176);
++    feed(device, output, EV_ABS, 0x2b, 500000);
++}
++static void contact(ev& device, Events& output, int major, bool with_timestamp) {
++    if (with_timestamp)
++        timestamp(device, output);
++    feed(device, output, EV_ABS, ABS_MT_POSITION_X, 400);
++    feed(device, output, EV_ABS, ABS_MT_POSITION_Y, 700);
++    feed(device, output, EV_ABS, ABS_MT_PRESSURE, 30);
++    feed(device, output, EV_ABS, ABS_MT_TRACKING_ID, 0);
++    feed(device, output, EV_ABS, ABS_MT_TOUCH_MAJOR, major);
++    feed(device, output, EV_ABS, ABS_MT_TOUCH_MINOR, major);
++    feed(device, output, EV_ABS, ABS_MT_ORIENTATION, 0);
++    feed(device, output, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++    feed(device, output, EV_ABS, ABS_MT_BLOB_ID, 0);
++    feed(device, output, EV_SYN, SYN_MT_REPORT, 0);
++    feed(device, output, EV_KEY, BTN_TOUCH, 1);
++    feed(device, output, EV_SYN, SYN_REPORT, 0);
++}
++static void slot_contact(ev& device, Events& output, int major) {
++    feed(device, output, EV_ABS, ABS_MT_SLOT, 0);
++    feed(device, output, EV_ABS, ABS_MT_TRACKING_ID, 0);
++    feed(device, output, EV_ABS, ABS_MT_POSITION_X, 400);
++    feed(device, output, EV_ABS, ABS_MT_POSITION_Y, 700);
++    feed(device, output, EV_ABS, ABS_MT_PRESSURE, 30);
++    feed(device, output, EV_ABS, ABS_MT_TOUCH_MAJOR, major);
++    feed(device, output, EV_SYN, SYN_REPORT, 0);
++}
++static void release(ev& device, Events& output) {
++    feed(device, output, EV_SYN, SYN_MT_REPORT, 0);
++    feed(device, output, EV_KEY, BTN_TOUCH, 0);
++    feed(device, output, EV_SYN, SYN_REPORT, 0);
++}
++static void assert_point(const Events& output, unsigned int index, int code,
++                         int x = 400, int y = 700) {
++    assert(output.size() > index);
++    assert(output[index].code == code);
++    assert(output[index].value == ((x << 16) | y));
++}
++int main(int argc, char **argv) {
++    assert(argc == 2);
++    std::string scenario = argv[1];
++    pollfd fd = {};
++    ev device = {};
++    Events output;
++    initialize(device, fd, "input_mt_wrapper");
++    if (scenario == "idle-protocol-a-sync") {
++        for (int frame = 0; frame < 8; ++frame) {
++            assert(feed(device, output, EV_SYN, SYN_MT_REPORT, 0) == 1);
++            assert(feed(device, output, EV_SYN, SYN_REPORT, 0) == 1);
++        }
++        assert(output.empty());
++        contact(device, output, 0, true);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++    } else if (scenario == "idle-sync-after-release") {
++        contact(device, output, 0, true);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++        output.clear();
++        for (int frame = 0; frame < 8; ++frame) {
++            assert(feed(device, output, EV_SYN, SYN_MT_REPORT, 0) == 1);
++            assert(feed(device, output, EV_SYN, SYN_REPORT, 0) == 1);
++        }
++        assert(output.empty());
++    } else if (scenario == "protocol-a-frame-separator") {
++        feed(device, output, EV_ABS, ABS_MT_POSITION_X, 400);
++        feed(device, output, EV_ABS, ABS_MT_POSITION_Y, 700);
++        assert(feed(device, output, EV_SYN, SYN_MT_REPORT, 0) == 1);
++        assert(output.empty());
++        assert(feed(device, output, EV_SYN, SYN_REPORT, 0) == 0);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++        assert(feed(device, output, EV_SYN, SYN_MT_REPORT, 0) == 1);
++        assert(feed(device, output, EV_SYN, SYN_REPORT, 0) == 0);
++        assert(output.size() == 2);
++        assert_point(output, 1, 0);
++    } else if (scenario == "timestamp") {
++        timestamp(device, output);
++        assert(output.empty());
++        contact(device, output, 1, true);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++    } else if (scenario == "undeclared-slot-capability") {
++        unsigned char bits[ABS_MAX / 8 + 1] = {};
++        assert(fixture_ioctl(fd.fd, EVIOCGBIT(EV_ABS, sizeof(bits)), bits) == sizeof(bits));
++        assert(bits[ABS_MT_POSITION_X / 8] & (1U << (ABS_MT_POSITION_X % 8)));
++        assert(bits[ABS_MT_POSITION_Y / 8] & (1U << (ABS_MT_POSITION_Y % 8)));
++        assert(bits[ABS_MT_POSITION / 8] & (1U << (ABS_MT_POSITION % 8)));
++        assert(!(bits[ABS_MT_SLOT / 8] & (1U << (ABS_MT_SLOT % 8))));
++        input_absinfo info;
++        std::memset(&info, 0x7f, sizeof(info));
++        assert(fixture_ioctl(fd.fd, EVIOCGABS(ABS_MT_SLOT), &info) == 0);
++        input_absinfo zero = {};
++        assert(std::memcmp(&info, &zero, sizeof(info)) == 0);
++        contact(device, output, 0, true);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++    } else if (scenario == "non-touch-capability") {
++        initialize(device, fd, "input_mt_wrapper", false, false, false);
++        unsigned char bits[ABS_MAX / 8 + 1] = {};
++        assert(fixture_ioctl(fd.fd, EVIOCGBIT(EV_ABS, sizeof(bits)), bits) == sizeof(bits));
++        for (auto byte : bits)
++            assert(byte == 0);
++        input_absinfo info = {};
++        assert(fixture_ioctl(fd.fd, EVIOCGABS(ABS_MT_POSITION), &info) == 0);
++        feed(device, output, EV_ABS, ABS_MT_POSITION, (400 << 16) | 700);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        assert(output.empty());
++    } else if (scenario == "slot-node-isolation") {
++        ev other = {};
++        pollfd other_fd = {};
++        initialize(other, other_fd, "input_mt_wrapper", true, true, false);
++        unsigned char bits[ABS_MAX / 8 + 1] = {};
++        assert(fixture_ioctl(other_fd.fd, EVIOCGBIT(EV_ABS, sizeof(bits)), bits) == sizeof(bits));
++        assert(bits[ABS_MT_SLOT / 8] & (1U << (ABS_MT_SLOT % 8)));
++        slot_contact(other, output, 1);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++        output.clear();
++        slot_contact(other, output, 0);
++        assert(output.size() == 1);
++        assert_point(output, 0, 0);
++        output.clear();
++        contact(device, output, 0, true);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++    } else if (scenario == "major-zero") {
++        contact(device, output, 0, false);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 1, 0);
++    } else if (scenario == "factory-first-frame") {
++        contact(device, output, 0, true);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++    } else if (scenario == "same-device-negative-id") {
++        contact(device, output, 1, false);
++        feed(device, output, EV_ABS, ABS_MT_TRACKING_ID, -1);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        output.clear();
++        contact(device, output, 1, false);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++    } else if (scenario == "other-device-negative-id") {
++        ev other = {};
++        pollfd other_fd = {};
++        initialize(other, other_fd, "type_b_test", true, true);
++        feed(other, output, EV_ABS, ABS_MT_TRACKING_ID, -1);
++        feed(other, output, EV_SYN, SYN_REPORT, 0);
++        output.clear();
++        contact(device, output, 1, false);
++        release(device, output);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++    } else if (scenario == "other-device-sync") {
++        ev other = {};
++        pollfd other_fd = {};
++        initialize(other, other_fd, "pmic_pwrkey", false, false, false);
++        feed(other, output, EV_SYN, SYN_REPORT, 0);
++        feed(other, output, EV_SYN, SYN_REPORT, 0);
++        assert(output.empty());
++        contact(device, output, 0, true);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++        output.clear();
++        feed(other, output, EV_SYN, SYN_REPORT, 0);
++        feed(other, output, EV_SYN, SYN_REPORT, 0);
++        assert(output.empty());
++        release(device, output);
++        assert(output.size() == 1);
++        assert_point(output, 0, 0);
++    } else if (scenario == "legacy-packed-position") {
++        initialize(device, fd, "legacy_packed_test", false);
++        feed(device, output, EV_ABS, ABS_MT_POSITION, (400 << 16) | 700);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++    } else if (scenario == "single-touch") {
++        initialize(device, fd, "single_touch_test", false, false, false);
++        axis(ABS_X, 1223);
++        axis(ABS_Y, 2699);
++        fixture_btn_touch = true;
++        assert(vk_init(&device) == 0);
++        feed(device, output, EV_ABS, ABS_X, 400);
++        feed(device, output, EV_ABS, ABS_Y, 700);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        feed(device, output, EV_KEY, BTN_TOUCH, 0);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        assert(output.size() == 2);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 0);
++    } else if (scenario == "ordinary-protocol-a") {
++        initialize(device, fd, "ordinary_protocol_a", true, false, false);
++        contact(device, output, 1, false);
++        feed(device, output, EV_ABS, ABS_MT_POSITION_X, 401);
++        feed(device, output, EV_ABS, ABS_MT_POSITION_Y, 701);
++        feed(device, output, EV_SYN, SYN_MT_REPORT, 0);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        release(device, output);
++        assert(output.size() == 3);
++        assert_point(output, 0, 1);
++        assert_point(output, 1, 1, 401, 701);
++        assert_point(output, 2, 0, 401, 701);
++    } else if (scenario == "type-b-negative-id") {
++        initialize(device, fd, "type_b_test", true, true, false);
++        feed(device, output, EV_ABS, ABS_MT_TRACKING_ID, -1);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        output.clear();
++        slot_contact(device, output, 1);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        assert(output.size() == 1);
++        assert_point(output, 0, 1);
++        feed(device, output, EV_ABS, ABS_MT_SLOT, 0);
++        feed(device, output, EV_ABS, ABS_MT_TRACKING_ID, -1);
++        feed(device, output, EV_SYN, SYN_REPORT, 0);
++        assert(output.size() == 2);
++        assert_point(output, 1, 0);
++    } else if (scenario == "wrapper-no-btn-touch") {
++        fixture_btn_touch = false;
++        assert(vk_init(&device) == 0);
++        contact(device, output, 1, false);
++        output.clear();
++        contact(device, output, 0, false);
++        assert(output.size() == 1);
++        assert_point(output, 0, 0);
++    } else if (scenario == "other-device-major-zero") {
++        initialize(device, fd, "other_protocol_a_test");
++        contact(device, output, 1, false);
++        output.clear();
++        contact(device, output, 0, false);
++        assert(output.size() == 1);
++        assert_point(output, 0, 0);
++    } else {
++        return 2;
++    }
++    std::printf("PASS %s\n", scenario.c_str());
++}
++"""
++
++SCENARIOS = (
++    "idle-protocol-a-sync", "idle-sync-after-release", "protocol-a-frame-separator",
++    "timestamp", "undeclared-slot-capability", "non-touch-capability",
++    "slot-node-isolation", "major-zero", "factory-first-frame",
++    "same-device-negative-id", "other-device-negative-id", "other-device-sync",
++    "legacy-packed-position", "single-touch", "ordinary-protocol-a",
++    "type-b-negative-id", "other-device-major-zero", "wrapper-no-btn-touch",
++)
++
++
++def extract(source, start, end):
++    begin = source.index(start)
++    return source[begin:source.index(end, begin)]
++
++
++def harness(source):
++    # Compile the production structs, capability probing and event state machine.
++    return "\n".join((
++        PREAMBLE,
++        extract(source, "#ifndef SYN_REPORT", "static struct pollfd ev_fds"),
++        extract(source, "static inline int ABS(", "int write_to_file("),
++        extract(source, "static char *vk_strtok_r(", "#define BITS_PER_LONG"),
++        extract(source, "static int vk_tp_to_screen(", "int ev_get("),
++        FIXTURES,
++    ))
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--baseline", action="store_true")
++    parser.add_argument("--emit-only", action="store_true")
++    args = parser.parse_args()
++    root = Path(__file__).resolve().parents[2]
++    if args.baseline:
++        source = subprocess.run(
++            ["git", "show", "HEAD:minuitwrp/events.cpp"], cwd=root,
++            check=True, capture_output=True, text=True,
++        ).stdout
++    else:
++        source = (root / "minuitwrp/events.cpp").read_text(encoding="utf-8")
++    code = harness(source)
++    if args.emit_only:
++        print(code)
++        return 0
++    print(f"Source SHA256 {hashlib.sha256(source.encode()).hexdigest()}", flush=True)
++    compiler = shutil.which("c++")
++    if compiler is None:
++        raise SystemExit("A host c++ compiler is required")
++    with tempfile.TemporaryDirectory(prefix="minuitwrp-input-") as temporary:
++        source_path = Path(temporary) / "events_protocol_a_test.cpp"
++        executable = Path(temporary) / "events_protocol_a_test"
++        source_path.write_text(code, encoding="utf-8")
++        subprocess.run(
++            [compiler, "-std=c++17", "-O0", str(source_path), "-o", str(executable)],
++            check=True,
++        )
++        failures = []
++        for scenario in SCENARIOS:
++            result = subprocess.run(
++                [str(executable), scenario], capture_output=True, text=True,
++                cwd=temporary,
++            )
++            if result.returncode:
++                failures.append(scenario)
++                print(f"FAIL {scenario}\n{result.stderr}", end="")
++            else:
++                print(result.stdout, end="")
++        print(f"{len(SCENARIOS) - len(failures)}/{len(SCENARIOS)} passed")
++        return bool(failures)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/minuitwrp/tests/graphics_blank_test.py b/minuitwrp/tests/graphics_blank_test.py
+new file mode 100644
+--- /dev/null
++++ b/minuitwrp/tests/graphics_blank_test.py
+@@ -0,0 +1,534 @@
++#!/usr/bin/env python3
++"""Exercise actual minuitwrp flip and blank functions in a temporary host stub.
++
++Run with a Linux host C++ compiler. --source-root selects a recovery source
++checkout containing minuitwrp/graphics.cpp and minuitwrp/graphics_drm.cpp.
++The default source root is the recovery checkout containing this test.
++Exit status is 0 for passing scenarios, 1 for regressions, 2 for setup errors.
++"""
++
++import argparse
++import hashlib
++from pathlib import Path
++import re
++import shutil
++import signal
++import subprocess
++import tempfile
++
++
++DEFAULT_SOURCE_ROOT = Path(__file__).resolve().parents[2]
++CPP_COMMENTS_AND_LITERALS = re.compile(
++    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
++    re.DOTALL,
++)
++
++
++PREAMBLE = r"""
++#include <array>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <poll.h>
++#include <sys/resource.h>
++
++#define __unused __attribute__((unused))
++
++using GGLubyte = unsigned char;
++struct GRSurface {
++    int width;
++    int height;
++    int row_bytes;
++    int pixel_bytes;
++    unsigned char* data;
++    unsigned format;
++};
++struct GGLSurface {
++    int version;
++    int width;
++    int height;
++    int stride;
++    int format;
++    GGLubyte* data;
++};
++struct GGLContext {
++    void (*colorBuffer)(GGLContext*, const GGLSurface*);
++};
++struct minui_backend {
++    GRSurface* (*init)(minui_backend*);
++    GRSurface* (*flip)(minui_backend*);
++    void (*blank)(minui_backend*, bool);
++    void (*exit)(minui_backend*);
++};
++static minui_backend* gr_backend = nullptr;
++static GRSurface* gr_draw = nullptr;
++static GGLContext* gr_context = nullptr;
++static GGLSurface gr_mem_surface;
++
++struct drmModeModeInfo {};
++struct drmModeCrtc {
++    uint32_t crtc_id;
++    drmModeModeInfo mode;
++};
++struct drmModeConnector {
++    uint32_t connector_id;
++};
++struct drmEventContext {
++    int version;
++    void (*page_flip_handler)(int, unsigned, unsigned, unsigned, void*);
++};
++constexpr unsigned DRM_MODE_PAGE_FLIP_EVENT = 1;
++constexpr int DRM_EVENT_CONTEXT_VERSION = 2;
++constexpr int TEST_DRM_FD = 17;
++constexpr uint32_t TEST_CRTC_ID = 23;
++constexpr uint32_t TEST_CONNECTOR_ID = 29;
++
++static int pageflip_calls;
++static int poll_calls;
++static int event_calls;
++static int crtc_enable_calls;
++static int crtc_disable_calls;
++static uint32_t submitted_fb;
++static uint32_t enabled_fb;
++static bool crtc_enabled = true;
++static bool fail_pageflip;
++static bool allow_blanked_pageflip;
++static void* pending_flip;
++
++static void require(bool condition, const char* message) {
++    if (!condition) {
++        std::fprintf(stderr, "CHECK FAILED %s\n", message);
++        std::exit(1);
++    }
++}
++
++static int drmModeSetCrtc(int fd, uint32_t crtc_id, uint32_t fb_id,
++                          uint32_t, uint32_t, uint32_t* connectors,
++                          int connector_count, drmModeModeInfo* mode) {
++    require(fd == TEST_DRM_FD, "set-crtc received the wrong fd");
++    require(crtc_id == TEST_CRTC_ID, "set-crtc received the wrong CRTC");
++    crtc_enabled = fb_id != 0;
++    if (crtc_enabled) {
++        require(connectors && *connectors == TEST_CONNECTOR_ID,
++                "unblank must restore the connector");
++        require(connector_count == 1 && mode,
++                "unblank must supply the CRTC mode");
++        ++crtc_enable_calls;
++        enabled_fb = fb_id;
++    } else {
++        require(!connectors && connector_count == 0 && !mode,
++                "blank must disable the CRTC");
++        ++crtc_disable_calls;
++    }
++    return 0;
++}
++
++static int drmModePageFlip(int fd, uint32_t crtc_id, uint32_t fb_id,
++                           unsigned flags, void* user_data) {
++    require(fd == TEST_DRM_FD && crtc_id == TEST_CRTC_ID,
++            "pageflip received the wrong DRM target");
++    require(flags == DRM_MODE_PAGE_FLIP_EVENT && user_data,
++            "pageflip must request a completion event");
++    ++pageflip_calls;
++    submitted_fb = fb_id;
++    if (fail_pageflip || (!crtc_enabled && !allow_blanked_pageflip)) {
++        errno = EINVAL;
++        return -1;
++    }
++    require(!pending_flip, "a previous pageflip is still pending");
++    pending_flip = user_data;
++    return 0;
++}
++
++static int fixture_poll(pollfd* fds, nfds_t count, int timeout) {
++    require(count == 1 && fds[0].fd == TEST_DRM_FD,
++            "poll must wait on the DRM fd");
++    require(fds[0].events == POLLIN && timeout == -1 && pending_flip,
++            "poll requires a pending pageflip");
++    ++poll_calls;
++    fds[0].revents = POLLIN;
++    return 1;
++}
++#define poll fixture_poll
++
++static int drmHandleEvent(int fd, drmEventContext* context) {
++    require(fd == TEST_DRM_FD && pending_flip,
++            "event handling requires a pending pageflip");
++    require(context->version == DRM_EVENT_CONTEXT_VERSION &&
++                context->page_flip_handler,
++            "event context must provide the completion handler");
++    ++event_calls;
++    void* user_data = pending_flip;
++    pending_flip = nullptr;
++    context->page_flip_handler(fd, 0, 0, 0, user_data);
++    return 0;
++}
++"""
++
++
++FIXTURES = r"""
++#undef poll
++
++using Pixels = std::array<unsigned char, 8>;
++static Pixels drawing_pixels = {{1, 2, 3, 4, 5, 6, 7, 8}};
++static Pixels replacement_pixels = {{11, 12, 13, 14, 15, 16, 17, 18}};
++static Pixels framebuffer_pixels[2];
++static GRSurface drawing_surface;
++static GRSurface replacement_surface;
++static drm_surface framebuffer_surfaces[2];
++static drmModeCrtc fixture_crtc;
++static drmModeConnector fixture_connector;
++static minui_backend backend;
++static GGLContext renderer;
++static int colorbuffer_calls;
++static const GGLSurface* last_colorbuffer;
++static GGLubyte* last_colorbuffer_data;
++static GGLContext* last_context;
++static GRSurface* backend_result;
++static int backend_flip_calls;
++
++static void record_colorbuffer(GGLContext* context, const GGLSurface* surface) {
++    ++colorbuffer_calls;
++    last_context = context;
++    last_colorbuffer = surface;
++    last_colorbuffer_data = surface->data;
++}
++
++static GRSurface* controlled_flip(minui_backend* active_backend) {
++    require(active_backend == &backend, "flip received the wrong backend");
++    ++backend_flip_calls;
++    return backend_result;
++}
++
++static void initialize(int buffer = 0) {
++    drawing_surface = {2, 2, 4, 2, drawing_pixels.data(), 1};
++    replacement_surface = {2, 2, 4, 2, replacement_pixels.data(), 1};
++    for (int index = 0; index < 2; ++index) {
++        framebuffer_pixels[index].fill(0xa0 + index);
++        framebuffer_surfaces[index].base = {
++            2, 2, 4, 2, framebuffer_pixels[index].data(), 1
++        };
++        framebuffer_surfaces[index].fb_id = 101 + index;
++        drm_surfaces[index] = &framebuffer_surfaces[index];
++    }
++    fixture_crtc.crtc_id = TEST_CRTC_ID;
++    fixture_connector.connector_id = TEST_CONNECTOR_ID;
++    main_monitor_crtc = &fixture_crtc;
++    main_monitor_connector = &fixture_connector;
++    drm_fd = TEST_DRM_FD;
++    current_buffer = buffer;
++    draw_buf = &drawing_surface;
++    backend = {nullptr, drm_flip, drm_blank, nullptr};
++    gr_backend = &backend;
++    gr_draw = draw_buf;
++    renderer.colorBuffer = record_colorbuffer;
++    gr_context = &renderer;
++    gr_mem_surface = {
++        sizeof(GGLSurface), 2, 2, 2, 1, drawing_pixels.data()
++    };
++    renderer.colorBuffer(&renderer, &gr_mem_surface);
++    colorbuffer_calls = 0;
++    // Initialize blanking through the production entry point in both versions.
++    drm_blank(&backend, false);
++    crtc_enable_calls = 0;
++    enabled_fb = 0;
++}
++
++static void require_renderer_state(GRSurface* expected, int expected_callbacks) {
++    require(gr_draw == expected, "gr_draw changed to the wrong surface");
++    require(gr_mem_surface.data == expected->data,
++            "the memory surface points to the wrong drawing data");
++    require(colorbuffer_calls == expected_callbacks,
++            "unexpected colorBuffer callback count");
++    require(last_context == &renderer && gr_context == &renderer,
++            "the renderer context changed");
++    require(last_colorbuffer == &gr_mem_surface &&
++                last_colorbuffer_data == expected->data,
++            "the renderer is bound to the wrong colorbuffer");
++    require(gr_mem_surface.version == sizeof(GGLSurface) &&
++                gr_mem_surface.width == 2 && gr_mem_surface.height == 2 &&
++                gr_mem_surface.stride == 2 && gr_mem_surface.format == 1,
++            "drawing surface metadata changed");
++    require(gr_backend == &backend, "the graphics backend changed");
++}
++
++static void flip_failure_retains_surface() {
++    initialize();
++    const Pixels original = drawing_pixels;
++    backend.flip = controlled_flip;
++    backend_result = nullptr;
++    gr_flip();
++    require_renderer_state(&drawing_surface, 0);
++    require(drawing_pixels == original, "failed flip changed drawing data");
++    require(backend_flip_calls == 1, "failed flip was retried unexpectedly");
++    backend_result = &replacement_surface;
++    gr_flip();
++    require_renderer_state(&replacement_surface, 1);
++    require(backend_flip_calls == 2, "retry did not call the backend");
++    require(drawing_pixels == original, "retry changed the previous buffer");
++}
++
++static void flip_success_updates_colorbuffer() {
++    initialize();
++    const Pixels original = drawing_pixels;
++    const Pixels replacement = replacement_pixels;
++    backend.flip = controlled_flip;
++    backend_result = &replacement_surface;
++    gr_flip();
++    require_renderer_state(&replacement_surface, 1);
++    require(backend_flip_calls == 1, "successful flip called the backend twice");
++    require(drawing_pixels == original && replacement_pixels == replacement,
++            "successful flip changed pixel data");
++}
++
++static void drm_failure_retains_draw() {
++    initialize(1);
++    const Pixels original = drawing_pixels;
++    const Pixels untouched = framebuffer_pixels[0];
++    fail_pageflip = true;
++    gr_flip();
++    require_renderer_state(&drawing_surface, 0);
++    require(pageflip_calls == 1 && poll_calls == 0 && event_calls == 0,
++            "failed pageflip must return without waiting for completion");
++    require(current_buffer == 1, "failed pageflip advanced current_buffer");
++    require(drawing_pixels == original && framebuffer_pixels[0] == untouched,
++            "failed pageflip damaged drawing data or the other framebuffer");
++    fail_pageflip = false;
++    gr_flip();
++    require_renderer_state(&drawing_surface, 1);
++    require(pageflip_calls == 2 && poll_calls == 1 && event_calls == 1,
++            "a successful retry must complete its pageflip");
++    require(current_buffer == 0 && !pending_flip,
++            "successful retry did not finish the buffer transition");
++    require(framebuffer_pixels[1] == original,
++            "successful retry failed to copy the drawing data");
++}
++
++static void blank_skips_pageflip() {
++    initialize();
++    const Pixels first = framebuffer_pixels[0];
++    const Pixels second = framebuffer_pixels[1];
++    const Pixels original = drawing_pixels;
++    drm_blank(&backend, true);
++    require(!crtc_enabled && crtc_disable_calls == 1,
++            "blank did not disable the CRTC");
++    require(drm_flip(&backend) == draw_buf,
++            "blanked flip must return the existing draw buffer");
++    require(drm_flip(&backend) == draw_buf,
++            "repeated blanked flip lost the draw buffer");
++    gr_flip();
++    require_renderer_state(&drawing_surface, 1);
++    require(pageflip_calls == 0 && poll_calls == 0 && event_calls == 0,
++            "blanked rendering submitted a pageflip or waited for events");
++    require(current_buffer == 0, "blanked rendering advanced current_buffer");
++    require(framebuffer_pixels[0] == first && framebuffer_pixels[1] == second,
++            "blanked rendering wrote a scanout framebuffer");
++    require(drawing_pixels == original, "blanked rendering changed drawing data");
++}
++
++static void unblank_resumes_pageflip() {
++    initialize(1);
++    const Pixels first = framebuffer_pixels[0];
++    drm_blank(&backend, true);
++    drm_blank(&backend, false);
++    require(crtc_enabled && crtc_disable_calls == 1 && crtc_enable_calls == 1,
++            "unblank did not restore the CRTC");
++    require(current_buffer == 1 && enabled_fb == drm_surfaces[1]->fb_id,
++            "unblank restored the wrong framebuffer");
++    gr_flip();
++    require_renderer_state(&drawing_surface, 1);
++    require(pageflip_calls == 1 && poll_calls == 1 && event_calls == 1,
++            "unblank must resume pageflip submission and completion");
++    require(submitted_fb == drm_surfaces[1]->fb_id && current_buffer == 0,
++            "resumed pageflip used the wrong buffer transition");
++    require(framebuffer_pixels[1] == drawing_pixels &&
++                framebuffer_pixels[0] == first,
++            "resumed pageflip copied to the wrong framebuffer");
++    require(!pending_flip, "resumed pageflip has an outstanding event");
++}
++
++static void buffer_survives_blank(int initial_buffer) {
++    initialize(initial_buffer);
++    const Pixels first = framebuffer_pixels[0];
++    const Pixels second = framebuffer_pixels[1];
++    // Exercise buffer stability even if DRM accepts a disabled-CRTC submission.
++    allow_blanked_pageflip = true;
++    drm_blank(&backend, true);
++    require(current_buffer == initial_buffer, "blank changed current_buffer");
++    for (int attempt = 0; attempt < 3; ++attempt) {
++        require(drm_flip(&backend) == draw_buf, "blanked render lost draw_buf");
++        require(current_buffer == initial_buffer,
++                "render while blanked changed current_buffer");
++    }
++    drm_blank(&backend, false);
++    require(current_buffer == initial_buffer, "unblank changed current_buffer");
++    require(enabled_fb == drm_surfaces[initial_buffer]->fb_id,
++            "unblank restored a different framebuffer");
++    require(pageflip_calls == 0 && poll_calls == 0 && event_calls == 0,
++            "a blank cycle submitted a pageflip");
++    require(framebuffer_pixels[0] == first && framebuffer_pixels[1] == second,
++            "a blank cycle modified the framebuffer contents");
++    require_renderer_state(&drawing_surface, 0);
++}
++
++static void buffer_zero_survives_blank() { buffer_survives_blank(0); }
++static void buffer_one_survives_blank() { buffer_survives_blank(1); }
++
++struct Scenario {
++    const char* name;
++    void (*run)();
++};
++static const Scenario scenarios[] = {
++    {"gr-flip-failure-retains-surface", flip_failure_retains_surface},
++    {"gr-flip-success-updates-colorbuffer", flip_success_updates_colorbuffer},
++    {"drm-pageflip-failure-retains-draw", drm_failure_retains_draw},
++    {"drm-blank-skips-pageflip", blank_skips_pageflip},
++    {"drm-unblank-resumes-pageflip", unblank_resumes_pageflip},
++    {"drm-blank-preserves-buffer-zero", buffer_zero_survives_blank},
++    {"drm-blank-preserves-buffer-one", buffer_one_survives_blank},
++};
++
++int main(int argc, char** argv) {
++    // The original gr_flip crashes. Keep that failure inside its child process.
++    const rlimit no_core = {0, 0};
++    if (setrlimit(RLIMIT_CORE, &no_core) != 0) {
++        std::perror("setrlimit");
++        return 2;
++    }
++    if (argc != 2)
++        return 2;
++    const std::string requested = argv[1];
++    if (requested == "--list") {
++        for (const auto& scenario : scenarios)
++            std::puts(scenario.name);
++        return 0;
++    }
++    for (const auto& scenario : scenarios) {
++        if (requested == scenario.name) {
++            scenario.run();
++            return 0;
++        }
++    }
++    std::fprintf(stderr, "Unknown scenario %s\n", argv[1]);
++    return 2;
++}
++"""
++
++
++def mask_cpp(source):
++    """Preserve offsets and newlines while hiding comments and quoted literals."""
++    return CPP_COMMENTS_AND_LITERALS.sub(
++        lambda match: re.sub(r"[^\n]", " ", match.group()), source
++    )
++
++
++def extract_function(source, masked, name):
++    pattern = (
++        r"^[ \t]*(?:static\s+)?(?:void|GRSurface\s*\*)\s*"
++        + re.escape(name)
++        + r"\s*\([^;{}]*\)\s*\{"
++    )
++    matches = list(re.finditer(pattern, masked, re.MULTILINE))
++    if len(matches) != 1:
++        raise ValueError(f"Expected one definition of {name}, found {len(matches)}")
++    match = matches[0]
++    depth = 1
++    for offset in range(match.end(), len(masked)):
++        if masked[offset] == "{":
++            depth += 1
++        elif masked[offset] == "}":
++            depth -= 1
++            if depth == 0:
++                return source[match.start():offset + 1]
++    raise ValueError(f"Unterminated function {name}")
++
++
++def harness(graphics, drm):
++    masked_graphics = mask_cpp(graphics)
++    masked_drm = mask_cpp(drm)
++    declarations = re.search(
++        r"^struct drm_surface\s*\{.*?(?=^static void drm_disable_crtc\s*\()",
++        masked_drm, re.MULTILINE | re.DOTALL,
++    )
++    if declarations is None:
++        raise ValueError("Cannot locate the production DRM declarations")
++    parts = [PREAMBLE, drm[declarations.start():declarations.end()]]
++    for name in (
++        "drm_disable_crtc", "drm_enable_crtc", "drm_blank",
++        "page_flip_complete", "drm_flip",
++    ):
++        parts.append(extract_function(drm, masked_drm, name))
++    parts.append(extract_function(graphics, masked_graphics, "gr_flip"))
++    parts.append(FIXTURES)
++    return "\n\n".join(parts)
++
++
++def run_scenarios(executable, temporary):
++    listing = subprocess.run(
++        [str(executable), "--list"], cwd=temporary, capture_output=True,
++        text=True, check=True, timeout=5,
++    )
++    scenarios = listing.stdout.splitlines()
++    if not scenarios:
++        raise ValueError("The host executable listed no scenarios")
++    failures = 0
++    for scenario in scenarios:
++        try:
++            result = subprocess.run(
++                [str(executable), scenario], cwd=temporary, capture_output=True,
++                text=True, stdin=subprocess.DEVNULL, timeout=5,
++            )
++        except subprocess.TimeoutExpired:
++            failures += 1
++            print(f"FAIL {scenario} (timeout)", flush=True)
++            continue
++        if result.returncode == 0:
++            print(f"PASS {scenario}", flush=True)
++            continue
++        failures += 1
++        status = (
++            signal.Signals(-result.returncode).name if result.returncode < 0
++            else f"exit {result.returncode}"
++        )
++        print(f"FAIL {scenario} ({status})", flush=True)
++        for output in (result.stdout, result.stderr):
++            if output.strip():
++                print(output.rstrip(), flush=True)
++    print(f"{len(scenarios) - failures}/{len(scenarios)} passed", flush=True)
++    return int(failures != 0)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--source-root", type=Path, default=DEFAULT_SOURCE_ROOT)
++    args = parser.parse_args()
++    try:
++        sources = []
++        for name in ("graphics.cpp", "graphics_drm.cpp"):
++            path = args.source_root / "minuitwrp" / name
++            content = path.read_bytes()
++            print(f"{path}\nSHA256 {hashlib.sha256(content).hexdigest()}", flush=True)
++            sources.append(content.decode("utf-8"))
++        code = harness(*sources)
++        compiler = shutil.which("c++")
++        if compiler is None:
++            raise ValueError("A Linux host c++ compiler is required")
++        with tempfile.TemporaryDirectory(prefix="minuitwrp-graphics-blank-") as temporary:
++            source_path = Path(temporary) / "graphics_blank_test.cpp"
++            executable = Path(temporary) / "graphics_blank_test"
++            source_path.write_text(code, encoding="utf-8")
++            subprocess.run(
++                [compiler, "-std=c++17", "-O0", str(source_path), "-o", str(executable)],
++                check=True, timeout=45, cwd=temporary,
++            )
++            return run_scenarios(executable, temporary)
++    except (OSError, ValueError, subprocess.SubprocessError) as error:
++        print(f"ERROR {error}", flush=True)
++        return 2
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

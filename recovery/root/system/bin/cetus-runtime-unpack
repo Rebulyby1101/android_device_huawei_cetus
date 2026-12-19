@@ -1,0 +1,49 @@
+#!/sbin/busybox sh
+# SPDX-License-Identifier: Apache-2.0
+# Static tools and the first-stage/USB modules remain in the outer LZ4 ramdisk.
+# init waits for this service before starting the hardware module loader.
+set +e
+BB=/sbin/busybox
+ROOT=/
+ARCHIVE=/cetus/runtime.tar.xz
+ARCHIVE_HASH=/cetus/runtime.tar.xz.sha256
+FILE_HASHES=/cetus/runtime-files.sha256
+STAGE=/cetus/.runtime-staging
+LOG_DIR=/cetus-logs
+LOG_FILE=$LOG_DIR/runtime-unpack.log
+
+"$BB" mkdir -p "$LOG_DIR"
+exec >> "$LOG_FILE" 2>&1
+printf 'Cetus recovery runtime extraction\n'
+/system/bin/setprop sys.cetus.runtime.ready 0
+/system/bin/setprop sys.cetus.runtime.failed 0
+
+fail() {
+    printf 'runtime_unpack_failed=%s\n' "$1"
+    printf '<3>cetus-runtime-unpack failed %s\n' "$1" > /dev/kmsg
+    "$BB" rm -rf "$STAGE"
+    /system/bin/setprop sys.cetus.runtime.failed 1
+    # Complete exec_start so the outer USB modules and ADB can still start.
+    exit 0
+}
+
+if [ ! -e "$ARCHIVE" ] && [ ! -e "$ARCHIVE_HASH" ] && [ ! -e "$FILE_HASHES" ]; then
+    printf 'runtime_unpack=uncompressed\n'
+    /system/bin/setprop sys.cetus.runtime.ready 1
+    exit 0
+fi
+[ -f "$ARCHIVE" ] && [ -f "$ARCHIVE_HASH" ] && [ -f "$FILE_HASHES" ] || fail missing_archive
+(cd "$ROOT" && "$BB" sha256sum -c "$ARCHIVE_HASH") || fail archive_checksum
+[ ! -e "$STAGE" ] && [ ! -L "$STAGE" ] || fail staging_exists
+"$BB" mkdir -m 0700 "$STAGE" || fail staging_mkdir
+"$BB" tar -xJpf "$ARCHIVE" -C "$STAGE" || fail extraction
+(cd "$STAGE" && "$BB" sha256sum -c "$FILE_HASHES") || fail extracted_checksum
+# Copy each top-level tree to preserve its metadata without changing / itself.
+for source in "$STAGE"/*; do
+    "$BB" cp -a "$source" "$ROOT/" || fail installation
+done
+(cd "$ROOT" && "$BB" sha256sum -c "$FILE_HASHES") || fail installed_checksum
+"$BB" rm -rf "$STAGE" || fail staging_cleanup
+printf 'runtime_unpack=ready\n'
+/system/bin/setprop sys.cetus.runtime.ready 1
+exit 0

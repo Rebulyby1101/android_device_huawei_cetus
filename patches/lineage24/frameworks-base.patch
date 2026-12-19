@@ -600,7 +600,7 @@ new file mode 100644
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java
 @@ -0,0 +1,906 @@
 +/*
-+ * Copyright (C) 2026 The LineageOS Project
++ * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +package com.android.server.biometrics.sensors.face.hidl;
@@ -1511,7 +1511,7 @@ new file mode 100644
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceCamera.java
 @@ -0,0 +1,169 @@
 +/*
-+ * Copyright (C) 2026 The LineageOS Project
++ * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +package com.android.server.biometrics.sensors.face.hidl;
@@ -1685,7 +1685,7 @@ new file mode 100644
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceHal.java
 @@ -0,0 +1,283 @@
 +/*
-+ * Copyright (C) 2026 The LineageOS Project
++ * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +package com.android.server.biometrics.sensors.face.hidl;
@@ -1973,7 +1973,7 @@ new file mode 100644
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceImage.java
 @@ -0,0 +1,72 @@
 +/*
-+ * Copyright (C) 2026 The LineageOS Project
++ * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +package com.android.server.biometrics.sensors.face.hidl;
@@ -2050,7 +2050,7 @@ new file mode 100644
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceLockout.java
 @@ -0,0 +1,132 @@
 +/*
-+ * Copyright (C) 2026 The LineageOS Project
++ * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +package com.android.server.biometrics.sensors.face.hidl;
@@ -2503,7 +2503,7 @@ new file mode 100644
 +++ b/services/core/java/com/android/server/biometrics/sensors/fingerprint/hidl/HuaweiUdfpsController.java
 @@ -0,0 +1,412 @@
 +/*
-+ * Copyright (C) 2026 The LineageOS Project
++ * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +package com.android.server.biometrics.sensors.fingerprint.hidl;

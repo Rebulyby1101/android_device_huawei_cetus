@@ -17,4 +17,5 @@ PRODUCT_BUILD_RECOVERY_IMAGE := true
 PRODUCT_PACKAGES += fastbootd
 
 PRODUCT_COPY_FILES += \
-    device/huawei/cetus/recovery/twrp.flags:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/twrp.flags
+    device/huawei/cetus/recovery/twrp.flags:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/twrp.flags \
+    device/huawei/cetus/recovery/root/system/etc/vintf/manifest.xml:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/vintf/manifest.xml
