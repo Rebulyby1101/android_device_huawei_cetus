@@ -11,7 +11,7 @@ source_dir=$(realpath "${1:-$device_dir/../../..}")
 [ -f "$source_dir/build/envsetup.sh" ]
 [ -f "$source_dir/vendor/lineage/vars/aosp_target_release" ]
 
-for project in build/blueprint build/soong build/make frameworks/base system/sepolicy system/linkerconfig external/f2fs-tools; do
+for project in build/blueprint build/soong build/make frameworks/base system/core system/sepolicy system/linkerconfig external/f2fs-tools; do
     patch_file="$device_dir/patches/lineage24/${project//\//-}.patch"
     if git -C "$source_dir/$project" apply --check "$patch_file" 2>/dev/null; then
         git -C "$source_dir/$project" apply "$patch_file"

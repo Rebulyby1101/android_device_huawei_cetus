@@ -174,7 +174,7 @@ PRODUCT_SOURCE_ROOT_DIRS += \
     cts/tests/tests/telecom3/Android.bp \
     cts/tests/tests/telephony/current/mockmodem/Android.bp \
     cts/tests/tests/telephony/current/src/android/telephony/cts/util/Android.bp \
-    cts/tests/tests/time/shell_utils/Android.bp \
+    cts/tests/tests/time/shell_utils/ \
     cts/tests/tests/uprobestats/jni/Android.bp \
     cts/tests/tests/view/Android.bp \
     cts/tests/tests/view/jni/Android.bp \

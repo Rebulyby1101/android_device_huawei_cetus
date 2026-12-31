@@ -6,6 +6,8 @@ on early-init
     start cetus-log-capture
     # Verify and unpack the inner XZ payload before hardware or crypto services.
     exec_start cetus-runtime-unpack
+    # Use the DRM renderer while the retained MSM fbdev cleanup is defective.
+    exec u:r:recovery:s0 root root -- /sbin/busybox sh -c "echo 0 > /sys/module/drm_kms_helper/parameters/fbdev_emulation"
     # Match the factory firmware loader before modules request firmware.
     write /proc/sys/kernel/firmware_config/force_sysfs_fallback 1
     # The touch, power-key, battery, thermal and USB drivers must be present
@@ -38,7 +40,7 @@ on post-fs
     start cetus-adsp-init
 
 on boot
-    write /sys/class/backlight/panel0-backlight/brightness 5000
+    write /sys/class/backlight/panel0-backlight/brightness 2048
 
 on property:sys.cetus.modules.ready=1
     chmod 0660 /sys/class/hw_power/interface/iin_thermal_all

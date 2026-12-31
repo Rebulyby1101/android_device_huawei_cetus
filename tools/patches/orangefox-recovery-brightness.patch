@@ -1,0 +1,23 @@
+diff --git a/twrp-functions.cpp b/twrp-functions.cpp
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -1645,6 +1645,19 @@
+ 
+ int TWFunc::Set_Brightness(std::string brightness_value)
+ {
++#ifdef TW_MAX_BRIGHTNESS
++  char *end = nullptr;
++  errno = 0;
++  const long level = strtol(brightness_value.c_str(), &end, 10);
++  if (errno == ERANGE || end == brightness_value.c_str() || *end != '\0' || level < 0)
++    {
++      LOGERR("Invalid brightness value: %s\n", brightness_value.c_str());
++      return -1;
++    }
++  // Old saved settings can exceed a newly configured panel maximum.
++  if (level > TW_MAX_BRIGHTNESS)
++    brightness_value = std::to_string(TW_MAX_BRIGHTNESS);
++#endif
+   int result = -1;
+   std::string secondary_brightness_file;
+ 

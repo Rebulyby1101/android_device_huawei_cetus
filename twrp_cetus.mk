@@ -14,7 +14,9 @@ PRODUCT_TARGET_VNDK_VERSION := 31
 PRODUCT_USE_DYNAMIC_PARTITIONS := true
 PRODUCT_BUILD_RECOVERY_IMAGE := true
 
-PRODUCT_PACKAGES += fastbootd
+PRODUCT_PACKAGES += \
+    dmctl.recovery \
+    fastbootd
 
 PRODUCT_COPY_FILES += \
     device/huawei/cetus/recovery/twrp.flags:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/twrp.flags \

@@ -159,12 +159,9 @@ for framebuffer in /sys/class/graphics/fb*; do
     else
         printf 'FRAMEBUFFER_DEVICE=%s|missing\n' "$framebuffer_name"
     fi
-    for attribute in name state blank mode modes virtual_size bits_per_pixel; do
-        if [ -r "$framebuffer/$attribute" ]; then
-            value=$(cat "$framebuffer/$attribute" 2>/dev/null)
-            printf 'FRAMEBUFFER_%s=%s|%s\n' "$attribute" "$framebuffer_name" "${value:-empty}"
-        fi
-    done
+    # The retained MSM module frees fb_info while its sysfs nodes remain live.
+    # Keep directory enumeration until framebuffer lifetime is repaired.
+    printf 'FRAMEBUFFER_ATTRIBUTES_SKIPPED=%s|registered_fb_lifetime_invalid\n' "$framebuffer_name"
 done
 
 for backlight in /sys/class/backlight/*; do

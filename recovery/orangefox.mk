@@ -12,6 +12,14 @@ TARGET_SCREEN_WIDTH := 1224
 TARGET_SCREEN_HEIGHT := 2700
 OF_SCREEN_H := 2382
 
+# Convert the captured 122-pixel top cutout inset to 1080-wide theme units.
+# Side padding matches the theme toolbar and clears the rounded panel corners.
+OF_STATUS_H := 108
+OF_STATUS_INDENT_LEFT := 48
+OF_STATUS_INDENT_RIGHT := 48
+OF_CLOCK_POS := 0
+OF_HIDE_NOTCH := 0
+
 # Disable MIUI-specific processing, OTA menus and property checks.
 OF_DISABLE_MIUI_SPECIFIC_FEATURES := 1
 OF_DISABLE_OTA_MENU := 1
@@ -24,6 +32,10 @@ OF_NO_MIUI_PATCH_WARNING := 1
 TW_EXCLUDE_DEFAULT_USB_INIT := true
 TW_USE_LEGACY_BATTERY_SERVICES := true
 OF_USE_LEGACY_BATTERY_SERVICES := 1
+
+# Supplied by the captured PM8350C flash module in the recovery ramdisk.
+OF_FL_PATH1 := /sys/class/leds/led:torch_0
+OF_FL_PATH2 := /sys/class/leds/led:switch_0
 
 # The postprocessor copies this full block-device path into RECOVERY_PARTITION.
 FOX_RECOVERY_INSTALL_PARTITION := /dev/block/bootdevice/by-name/recovery_ramdisk

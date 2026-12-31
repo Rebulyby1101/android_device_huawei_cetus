@@ -1,0 +1,11 @@
+--- a/OrangeFox_A12.sh
++++ b/OrangeFox_A12.sh
+@@ -1112,6 +1112,6 @@
+      echo -e "${GREEN}-- Disabling the magisk addon entries in advanced.xml ...${NC}"
+      Led_xml_File=$FOX_RAMDISK/twres/pages/advanced.xml
+-     sed -i "/>mod_magisk</I,+0 d" $Led_xml_File
+-     sed -i "/>mod_unmagisk</I,+0 d" $Led_xml_File
++     sed -i "/>mod_magisk</d" "$Led_xml_File"
++     sed -i "/>mod_unmagisk</d" "$Led_xml_File"
+      sed -i "s/>Magisk</>Magisk ({@disabled})</" $Led_xml_File
+   fi

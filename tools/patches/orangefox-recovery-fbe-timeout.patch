@@ -1,0 +1,125 @@
+diff --git a/partition.cpp b/partition.cpp
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -670,6 +670,15 @@
+ 	wipe_exclusions.add_absolute_dir(path);
+ }
+ 
++// The marker is packaged only in the Cetus recovery ramdisk.
++static bool CetusFbePending() {
++#if defined(TW_INCLUDE_CRYPTO) && defined(TW_INCLUDE_FBE)
++	return access("/cetus-recovery-init-diagnostics", F_OK) == 0;
++#else
++	return false;
++#endif
++}
++
+ void TWPartition::Setup_Data_Partition(bool Display_Error) {
+ 	if (Mount_Point != "/data")
+ 		return;
+@@ -679,7 +688,8 @@
+ 
+ #ifdef TW_INCLUDE_CRYPTO
+ 	#ifdef OF_FIX_DECRYPTION_ON_DATA_MEDIA
+-	if (datamedia)
++	// Detect FBE before setting up media on a Cetus bring-up build.
++	if (datamedia && !CetusFbePending())
+ 		Setup_Data_Media();
+ 	#endif
+ 	Can_Be_Encrypted = true;
+@@ -688,6 +698,8 @@
+ 	if (strcmp(crypto_blkdev, "error") != 0) {
+ 		Set_FBE_Status();
+ 		Decrypted_Block_Device = crypto_blkdev;
++		if (Is_FBE && CetusFbePending())
++			return; // A metadata mapping does not unlock FBE directories.
+ 		LOGINFO("Data already decrypted, new block device: '%s'\n", crypto_blkdev);
+ 		#ifndef OF_FIX_DECRYPTION_ON_DATA_MEDIA
+ 		if (datamedia)
+@@ -696,6 +708,10 @@
+ 		DataManager::SetValue(TW_IS_ENCRYPTED, 0);
+ 		DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
+ 	} else if (!Mount(false)) {
++		if (CetusFbePending() && !Key_Directory.empty()) {
++			Set_FBE_Status();
++			return;
++		}
+ 		if (Is_Present) {
+ 			DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
+ 			if (Key_Directory.empty()) {
+@@ -731,7 +747,10 @@
+ 		DataManager::GetValue(TW_IS_FBE, is_device_fbe);
+ 		char crypto_state[255];
+ 		property_get("ro.crypto.state", crypto_state, "error");
+-		if (!Decrypt_FBE_DE() && strcmp(crypto_state, "error") != 0) {
++		const bool de_initialized = Decrypt_FBE_DE();
++		if (!de_initialized && Is_FBE && CetusFbePending())
++			return; // Preserve locked state even when ro.crypto.state is absent.
++		if (!de_initialized && strcmp(crypto_state, "error") != 0) {
+ 			if (is_device_fbe == 1) {
+ 			     // check whether the device is encrypted, and, if so, report decryption failure
+ 			     if (PartitionManager.Storage_Is_Encrypted() && DataManager::GetStrValue("fox_dfe_formatted") != "1")
+@@ -758,6 +777,17 @@
+ }
+ 
+ void TWPartition::Set_FBE_Status() {
++	if (CetusFbePending() && (!Key_Directory.empty() ||
++		TWFunc::Path_Exists("/data/unencrypted/key/version"))) {
++		Is_FBE = true;
++		Is_Encrypted = true;
++		Is_Decrypted = false;
++		DataManager::SetValue(TW_IS_FBE, 1);
++		DataManager::SetValue(TW_IS_ENCRYPTED, 1);
++		DataManager::SetValue(TW_IS_DECRYPTED, 0);
++		DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
++		return;
++	}
+ 	DataManager::SetValue(TW_IS_DECRYPTED, 1);
+ 	Is_Encrypted = true;
+ 	Is_Decrypted = true;
+@@ -775,6 +805,8 @@
+ if (TWFunc::Path_Exists("/data/unencrypted/key/version")) {
+ 		DataManager::SetValue(TW_CRYPTO_PWTYPE, "0"); //Set initial value so that recovery will not be confused when using unencrypted data or failed to decrypt data
+ 		DataManager::SetValue(TW_IS_FBE, 1);
++		if (CetusFbePending())
++			Set_FBE_Status();
+ 		PartitionManager.Set_Crypto_State();
+ 		PartitionManager.Set_Crypto_Type("file");
+ 		LOGINFO("File Based Encryption is present\n");
+@@ -845,6 +877,10 @@
+ #else
+ 	LOGERR("FBE found but FBE support not present!\n");
+ #endif
++	}
++	if (Is_FBE && CetusFbePending()) {
++		LOGINFO("Cetus stock FBE decryption pending; /data remains encrypted and locked\n");
++		return false;
+ 	}
+ 	DataManager::SetValue(TW_IS_FBE, 0);
+ 	return false;
+@@ -1255,6 +1291,8 @@
+ }
+ 
+ void TWPartition::Setup_Data_Media() {
++	if (Mount_Point == "/data" && Is_FBE && !Is_Decrypted && CetusFbePending())
++		return;
+ 	LOGINFO("Setting up '%s' as data/media emulated storage.\n", Mount_Point.c_str());
+ 	if (Storage_Name.empty() || Storage_Name == "Data")
+ 		Storage_Name = "Internal Storage";
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2037,6 +2037,13 @@
+ 
+ int TWPartitionManager::Decrypt_Device(string Password, int user_id) {
+ #ifdef TW_INCLUDE_CRYPTO
++#ifdef TW_INCLUDE_FBE
++  if (DataManager::GetIntValue(TW_IS_FBE) &&
++      access("/cetus-recovery-init-diagnostics", F_OK) == 0) {
++    LOGINFO("Cetus stock FBE decryption pending; /data remains encrypted and locked\n");
++    return -1;
++  }
++#endif
+   char crypto_blkdev[PROPERTY_VALUE_MAX];
+   std::vector < TWPartition * >::iterator iter;
+ 

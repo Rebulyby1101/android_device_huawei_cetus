@@ -1,0 +1,11 @@
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -2246,5 +2246,7 @@
+ 	# Modifying ramdisk contents...
+ 	$(if $(filter true,$(BOARD_BUILD_SYSTEM_ROOT_IMAGE)),, \
+-	  ln -sf /system/bin/init $(TARGET_RECOVERY_ROOT_OUT)/init)
++	  $(if $(filter twrp_cetus,$(TARGET_PRODUCT)), \
++	    rm -f $(TARGET_RECOVERY_ROOT_OUT)/init && cp $(TARGET_RAMDISK_OUT)/init $(TARGET_RECOVERY_ROOT_OUT)/init, \
++	    ln -sf /system/bin/init $(TARGET_RECOVERY_ROOT_OUT)/init))
+ 	# Removes $(TARGET_RECOVERY_ROOT_OUT)/init*.rc EXCEPT init.recovery*.rc.
+ 	find $(TARGET_RECOVERY_ROOT_OUT) -maxdepth 1 -name 'init*.rc' -type f -not -name "init.recovery.*.rc" | xargs rm -f

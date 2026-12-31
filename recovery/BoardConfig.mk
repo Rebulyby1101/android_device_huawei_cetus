@@ -35,8 +35,8 @@ TW_THEME := portrait_hdpi
 TW_EXTRA_LANGUAGES := true
 TW_DEFAULT_LANGUAGE := zh_CN
 TW_BRIGHTNESS_PATH := /sys/class/backlight/panel0-backlight/brightness
-TW_MAX_BRIGHTNESS := 10000
-TW_DEFAULT_BRIGHTNESS := 5000
+TW_MAX_BRIGHTNESS := 4095
+TW_DEFAULT_BRIGHTNESS := 2048
 TW_CUSTOM_CPU_TEMP_PATH := "/sys/class/thermal/thermal_zone27/temp"
 TW_INCLUDE_FASTBOOTD := true
 TW_INCLUDE_RESETPROP := true
@@ -48,6 +48,13 @@ VENDOR_SECURITY_PATCH := 2018-06-19
 TW_INCLUDE_CRYPTO := true
 TW_INCLUDE_CRYPTO_FBE := true
 
-ifneq ($(wildcard bootable/recovery/orangefox.mk),)
-include $(DEVICE_PATH)/recovery/orangefox.mk
+ifeq ($(wildcard bootable/recovery/orangefox.mk),)
+$(error Cetus recovery requires the OrangeFox R12.1 core)
 endif
+ifeq ($(wildcard vendor/recovery/OrangeFox_A12.sh),)
+$(error Cetus recovery requires the OrangeFox Android 12 vendor)
+endif
+ifneq ($(strip $(NOT_ORANGEFOX)),)
+$(error NOT_ORANGEFOX is incompatible with the Cetus recovery target)
+endif
+include $(DEVICE_PATH)/recovery/orangefox.mk

@@ -1,0 +1,15 @@
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -1454,9 +1454,11 @@
+ 		LOGINFO("No recovery folder found. Using default folder.\n");
+ 		if (android::base::GetProperty(TW_FASTBOOT_MODE_PROP, "0") != "1") {
+ 			TWPartition* SDCard = PartitionManager.Find_Partition_By_Path(DataManager::GetCurrentStoragePath());
+-			if (SDCard->Mount(true)) {
++			if (SDCard && SDCard->Mount(true)) {
+ 				mainPath += TW_DEFAULT_RECOVERY_FOLDER;
+ 				mkdir(mainPath.c_str(), 0777);
++			} else if (!SDCard) {
++				LOGINFO("Recovery storage partition is unavailable at '%s'.\n", mainPath.c_str());
+ 			}
+ 		}
+ 		goto exit;

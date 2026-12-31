@@ -1,0 +1,141 @@
+--- a/orangefox.mk
++++ b/orangefox.mk
+@@ -559,6 +559,12 @@
+     LOCAL_CFLAGS += -DOF_FORCE_CHECK_RAMDISK_CHECKSUM='"1"'
+ endif
+ 
++# Huawei split recovery stores its ramdisk in a dedicated boot-format image.
++ifneq ($(OF_RECOVERY_RAMDISK_PARTITION),)
++    LOCAL_CFLAGS += -DOF_RECOVERY_RAMDISK_PARTITION='"$(OF_RECOVERY_RAMDISK_PARTITION)"'
++    LOCAL_C_INCLUDES += $(DEVICE_PATH)/recovery
++endif
++
+ # vAB - whether to disable the flash current OrangeFox menu
+ ifeq ($(OF_NO_REFLASH_CURRENT_ORANGEFOX),1)
+     LOCAL_CFLAGS += -DOF_NO_REFLASH_CURRENT_ORANGEFOX='"1"'
+--- a/twrpRepacker.cpp
++++ b/twrpRepacker.cpp
+@@ -28,6 +28,9 @@
+ #include "twcommon.h"
+ #include "variables.h"
+ #include "gui/gui.hpp"
++#ifdef OF_RECOVERY_RAMDISK_PARTITION
++#include "cetus_recovery_avb.h"
++#endif
+ 
+ bool twrpRepacker::Prepare_Empty_Folder(const std::string& Folder) {
+ 	if (TWFunc::Path_Exists(Folder))
+@@ -122,11 +125,16 @@
+ 	}
+ 	DataManager::SetProgress(0);
+ 	PartitionManager.Update_System_Details();
+-	TWPartition* part = PartitionManager.Find_Partition_By_Path("/boot");
++	std::string dest_partition = "/boot";
++#ifdef OF_RECOVERY_RAMDISK_PARTITION
++	if (Repack_Options.Type != REPLACE_KERNEL)
++		dest_partition = OF_RECOVERY_RAMDISK_PARTITION;
++#endif
++	TWPartition* part = PartitionManager.Find_Partition_By_Path(dest_partition);
+ 	if (part)
+ 		gui_msg(Msg("unpacking_image=Unpacking {1}...")(part->Get_Display_Name()));
+ 	else {
+-		gui_msg(Msg(msg::kError, "unable_to_locate=Unable to locate {1}.")("/boot"));
++		gui_msg(Msg(msg::kError, "unable_to_locate=Unable to locate {1}.")(dest_partition));
+ 		return false;
+ 	}
+ 	if (!Backup_Image_For_Repack(part, REPACK_ORIG_DIR, Repack_Options.Backup_First, gui_lookup("repack", "Repack")))
+@@ -202,9 +210,19 @@
+ 		return false;
+ 	}
+ 
++#ifdef OF_RECOVERY_RAMDISK_PARTITION
++	if (dest_partition == OF_RECOVERY_RAMDISK_PARTITION) {
++		std::string error;
++		if (!CetusUpdateRecoveryRamdiskAvb(path + "new-boot.img", error)) {
++			LOGERR("Recovery ramdisk AVB update failed: %s\n", error.c_str());
++			return false;
++		}
++	}
++#endif
++
+ 	DataManager::SetProgress(.75);
+ 	std::string file = "new-boot.img";
+-	DataManager::SetValue("tw_flash_partition", "/boot;");
++	DataManager::SetValue("tw_flash_partition", dest_partition + ";");
+ 	if (!PartitionManager.Flash_Image(path, file)) {
+ 		LOGINFO("Error flashing new image\n");
+ 		return false;
+@@ -249,7 +267,7 @@
+ 		}
+ 		DataManager::SetProgress(.75);
+ 		std::string file = "new-boot.img";
+-		DataManager::SetValue("tw_flash_partition", "/boot;");
++		DataManager::SetValue("tw_flash_partition", dest_partition + ";");
+ 		if (!PartitionManager.Flash_Image(path, file)) {
+ 			LOGINFO("Error flashing new image\n");
+ 			return false;
+@@ -258,7 +276,10 @@
+ 		TWFunc::removeDir(REPACK_ORIG_DIR, false);
+ 	}}
+ 	TWFunc::removeDir(REPACK_NEW_DIR, false);
+-	gui_msg(Msg(msg::kWarning, "repack_overwrite_warning=If device was previously rooted, then root has been overwritten and will need to be reinstalled."));
++	if (dest_partition == "/boot")
++		gui_msg(Msg(msg::kWarning, "repack_overwrite_warning=If device was previously rooted, then root has been overwritten and will need to be reinstalled."));
++	if (!part->Is_SlotSelect())
++		return true;
+ 	string Current_Slot = PartitionManager.Get_Active_Slot_Display();
+ 		if (Current_Slot == "A")
+ 			PartitionManager.Override_Active_Slot("B");
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -69,6 +69,9 @@
+ #include "set_metadata.h"
+ #include "twinstall.h"
+ #include "gui/pages.hpp"
++#ifdef OF_RECOVERY_RAMDISK_PARTITION
++#include "cetus_recovery_avb.h"
++#endif
+ 
+ extern "C"
+ {
+@@ -2752,7 +2755,11 @@
+     {
+        tmpstr = Boot->Actual_Block_Device;
+ #else 
++#ifdef OF_RECOVERY_RAMDISK_PARTITION
++  TWPartition *Recovery = PartitionManager.Find_Partition_By_Path(OF_RECOVERY_RAMDISK_PARTITION);
++#else
+   TWPartition *Recovery = PartitionManager.Find_Partition_By_Path("/recovery");
++#endif
+   if (Boot != NULL && Recovery != NULL)
+     {
+       if (is_boot)
+@@ -2880,6 +2887,28 @@
+ 	        if (Magiskboot_Repack_Patch_VBMeta() && is_boot == false)
+ 	           AppendLineToFile (cmd_script2, magiskboot_sbin + " hexpatch new-boot.img 0000000300000000617662746f6f6c 0000000000000000617662746f6f6c > /dev/null 2>&1");
+ 		*/
++#ifdef OF_RECOVERY_RAMDISK_PARTITION
++	        if (!is_boot) {
++	            AppendLineToFile(cmd_script2, "exit 0");
++	            res = Exec_Cmd(cmd_script2, result);
++	            unlink(cmd_script2.c_str());
++	            if (res != 0)
++	                return false;
++	            std::string error;
++	            std::string image_path = Fox_tmp_dir + "/new-boot.img";
++	            if (!CetusUpdateRecoveryRamdiskAvb(image_path, error)) {
++	                LOGERR("Recovery ramdisk AVB update failed: %s\n", error.c_str());
++	                return false;
++	            }
++	            std::string image_folder = Fox_tmp_dir;
++	            std::string image_name = "new-boot.img";
++	            DataManager::SetValue("tw_flash_partition", OF_RECOVERY_RAMDISK_PARTITION ";");
++	            retval = PartitionManager.Flash_Image(image_folder, image_name);
++	            TWFunc::removeDir(Fox_tmp_dir, false);
++	            PartitionManager.UnMount_By_Path(PartitionManager.Get_Android_Root_Path(), false);
++	            return retval;
++	        }
++#endif
+ 	        AppendLineToFile (cmd_script2, "LOGINFO \"- Flashing repacked image ...\"");
+ 	        #if defined(AB_OTA_UPDATER) || defined(OF_AB_DEVICE)
+ 	        AppendLineToFile (cmd_script2, "dd if=new-boot.img of=" + tmpstr + " > /dev/null 2>&1");

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <!-- Keep SystemUI content centered in the cutout-safe status bar. -->
+    <dimen name="status_bar_padding_top">0dp</dimen>
+
+    <!-- StatusBarContentInsetsProvider supplies the 48px rounded-corner inset.
+         The clock uses the outer 4dp padding. System icons already have an
+         inner 4dp end padding, so clear the outer end padding for symmetry. -->
+    <dimen name="status_bar_padding_start">4dp</dimen>
+    <dimen name="status_bar_padding_end">0dp</dimen>
+    <dimen name="status_bar_icons_padding_end">4dp</dimen>
+
+    <!-- Match the measured 98px factory corner mask on the status-bar layer. -->
+    <dimen name="config_rounded_mask_size">98px</dimen>
+    <dimen name="config_rounded_mask_size_top">98px</dimen>
+    <dimen name="config_rounded_mask_size_bottom">98px</dimen>
+</resources>

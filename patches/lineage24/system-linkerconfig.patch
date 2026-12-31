@@ -223,3 +223,76 @@
 +  EXPECT_THAT(ns.GetLink("vndk").GetSharedLibs(),
 +              Contains("vendor.huawei.hardware.graphics.common@1.0.so"));
 +}
+--- a/main.cc
++++ b/main.cc
+@@ -21,6 +21,11 @@
+ #include <iostream>
+ #include <string>
+ 
++#ifndef __ANDROID__
++#include <map>
++#include <android-base/properties.h>
++#endif
++
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <getopt.h>
+@@ -62,6 +67,7 @@
+     {"deprecate_vndk", no_argument, 0, 'd'},
+     {"recovery", no_argument, 0, 'y'},
+     {"treblelize", no_argument, 0, 'z'},
++    {"property", required_argument, 0, 1000},
+ #endif
+     {"help", no_argument, 0, 'h'},
+     {0, 0, 0, 0}};
+@@ -76,6 +82,9 @@
+   bool is_recovery;
+   bool deprecate_vndk;
+   bool is_treblelized;
++#ifndef __ANDROID__
++  std::map<std::string, std::string> properties;
++#endif
+ };
+ 
+ [[noreturn]] void PrintUsage(int status = EXIT_SUCCESS) {
+@@ -88,6 +97,7 @@
+                " --product_vndk <product vndk version>"
+                " --recovery"
+                " --treblelize"
++               " [--property KEY=VALUE]..."
+ #endif
+                " [--help]"
+             << std::endl;
+@@ -131,6 +141,18 @@
+       case 'y':
+         args->is_recovery = true;
+         break;
++#ifndef __ANDROID__
++      case 1000: {
++        const std::string property(optarg);
++        const auto separator = property.find('=');
++        if (separator == std::string::npos || separator == 0) {
++          return false;
++        }
++        args->properties[property.substr(0, separator)] =
++            property.substr(separator + 1);
++        break;
++      }
++#endif
+       case 'h':
+         PrintUsage();
+       default:
+@@ -149,6 +171,13 @@
+ #ifndef __ANDROID__
+   if (!args.is_recovery && args.root == "") {
+     PrintUsage();
++  }
++  // Var() falls back to libbase; some callers also use GetBoolProperty().
++  for (const auto& [key, value] : args.properties) {
++    if (!android::base::SetProperty(key, value)) {
++      std::cerr << "Failed to set host property " << key << std::endl;
++      exit(EXIT_FAILURE);
++    }
+   }
+   android::linkerconfig::modules::Variables::AddValue("ro.vndk.version",
+                                                       args.vndk_version);

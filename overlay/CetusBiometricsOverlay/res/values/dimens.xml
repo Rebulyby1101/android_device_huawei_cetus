@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <!--
+        CET-AL00 factory panel geometry. The display is 1224 x 2700 at
+        density 520, with a 122-pixel top cutout and 98-pixel rounded
+        corners. The content padding matches the measured safe edge used
+        by the recovery status bar.
+    -->
+    <dimen name="rounded_corner_radius_top">98px</dimen>
+    <dimen name="rounded_corner_radius_bottom">98px</dimen>
+    <dimen name="rounded_corner_content_padding">48px</dimen>
+
+    <!-- SystemBarUtils uses the cutout safe inset for portrait height. The
+         explicit portrait value also keeps keyguard and rotated resources
+         aligned when the cutout is unavailable during early boot. -->
+    <dimen name="status_bar_height_default">28dp</dimen>
+    <dimen name="status_bar_height_portrait">122px</dimen>
+    <dimen name="status_bar_height_landscape">28dp</dimen>
+</resources>

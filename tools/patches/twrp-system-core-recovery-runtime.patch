@@ -1,0 +1,28 @@
+--- a/init/parser.cpp
++++ b/init/parser.cpp
+@@ -17,6 +17,7 @@
+ #include "parser.h"
+ 
+ #include <dirent.h>
++#include <unistd.h>
+ 
+ #include <android-base/chrono_utils.h>
+ #include <android-base/file.h>
+@@ -140,6 +141,17 @@
+ }
+ 
+ bool Parser::ParseConfigFile(const std::string& path) {
++    if (access("/cetus-recovery-init-diagnostics", F_OK) == 0) {
++        for (const char* replaced : {"/vendor/etc/init/usb_port.rc",
++                                     "/vendor/etc/init/init.recovery.huawei.rc",
++                                     "/vendor/etc/init/init.recovery.taro_64.rc",
++                                     "/vendor/etc/init/aptouch_daemon.rc"}) {
++            if (path == replaced) {
++                LOG(INFO) << "Cetus recovery replaced factory init file " << path;
++                return true;
++            }
++        }
++    }
+     LOG(INFO) << "Parsing file " << path << "...";
+     android::base::Timer t;
+     auto config_contents = ReadFile(path);

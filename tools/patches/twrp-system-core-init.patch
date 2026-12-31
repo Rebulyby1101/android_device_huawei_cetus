@@ -1,0 +1,394 @@
+--- a/init/first_stage_init.cpp
++++ b/init/first_stage_init.cpp
+@@ -17,16 +17,23 @@
+ #include "first_stage_init.h"
+ 
+ #include <dirent.h>
++#include <errno.h>
+ #include <fcntl.h>
++#include <linux/reboot.h>
+ #include <paths.h>
++#include <poll.h>
+ #include <stdlib.h>
+ #include <sys/mount.h>
+ #include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <sys/syscall.h>
+ #include <sys/sysmacros.h>
+ #include <sys/types.h>
+ #include <sys/utsname.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <cstdint>
+ #include <filesystem>
+ #include <string>
+ #include <vector>
+@@ -34,9 +41,11 @@
+ #include <android-base/chrono_utils.h>
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
++#include <android-base/unique_fd.h>
+ #include <modprobe/modprobe.h>
+ #include <private/android_filesystem_config.h>
+ 
++#include "block_dev_initializer.h"
+ #include "debug_ramdisk.h"
+ #include "first_stage_console.h"
+ #include "first_stage_mount.h"
+@@ -103,10 +112,208 @@
+ }
+ 
+ bool ForceNormalBoot(const std::string& cmdline, const std::string& bootconfig) {
++    if (IsRecoveryMode() && access("/cetus-recovery-init-diagnostics", F_OK) == 0) {
++        return false;
++    }
+     bool twrp_fastboot = cmdline.find("twrpfastboot=1") == std::string::npos;
+     bool normal_boot = bootconfig.find("androidboot.force_normal_boot = \"1\"") != std::string::npos ||
+            cmdline.find("androidboot.force_normal_boot=1") != std::string::npos;
+     return twrp_fastboot && normal_boot;
++}
++
++// The child exits explicitly after capture/watchdog processing.
++[[noreturn]] void RunCetusInitDiagnostics(int session_fd, int dev_fd, bool armed) {
++    setsid();
++    const auto deadline = boot_clock::now() + 300s;
++    constexpr size_t kKernelLogLimit = 4 * 1024 * 1024;
++    constexpr uint64_t kMinimumFree = 1024 * 1024;
++    int input = TEMP_FAILURE_RETRY(openat(dev_fd, "kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC));
++    int output = TEMP_FAILURE_RETRY(
++            openat(session_fd, "kernel-early.log",
++                   O_WRONLY | O_CREAT | O_APPEND | O_DSYNC | O_CLOEXEC | O_NOFOLLOW, 0600));
++    struct stat info = {};
++    bool capture = input >= 0 && output >= 0 && fstat(output, &info) == 0 &&
++                   S_ISREG(info.st_mode) && info.st_size >= 0 &&
++                   info.st_size < static_cast<off_t>(kKernelLogLimit);
++    size_t total = capture ? static_cast<size_t>(info.st_size) : 0;
++    bool timed_out = false;
++    while (capture || armed) {
++        if (armed && faccessat(dev_fd, ".cetus-test-host-connected", F_OK, 0) == 0) {
++            armed = false;
++        }
++        if (armed && boot_clock::now() >= deadline) {
++            timed_out = true;
++            break;
++        }
++        if (!capture) {
++            poll(nullptr, 0, 1000);
++            continue;
++        }
++        pollfd event = {input, POLLIN, 0};
++        int ready = poll(&event, 1, 1000);
++        if (ready < 0 && errno == EINTR) continue;
++        if (ready == 0) continue;
++        if (ready < 0 || (event.revents & (POLLHUP | POLLNVAL)) != 0) {
++            capture = false;
++            continue;
++        }
++        char buffer[8192];
++        ssize_t count = read(input, buffer, sizeof(buffer));
++        // POLLERR/EPIPE reports overwritten kmsg records. The next read can recover.
++        if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EPIPE)) continue;
++        if (count <= 0) {
++            capture = false;
++            continue;
++        }
++        size_t bytes = std::min(static_cast<size_t>(count), kKernelLogLimit - total);
++        struct statvfs space = {};
++        if (fstatvfs(output, &space) != 0 ||
++            static_cast<uint64_t>(space.f_bavail) * space.f_frsize < kMinimumFree + bytes ||
++            !android::base::WriteFully(output, buffer, bytes)) {
++            capture = false;
++            continue;
++        }
++        total += bytes;
++        capture = total < kKernelLogLimit;
++    }
++    if (input >= 0) close(input);
++    if (output >= 0) close(output);
++    close(session_fd);
++    close(dev_fd);
++    if (timed_out) {
++        sync();
++        // Avoid init logging and property services in this first-stage child.
++        syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2,
++                "bootloader");
++        _exit(1);
++    }
++    _exit(0);
++}
++
++void StartCetusInitDiagnostics(const std::string& cmdline, const std::string& bootconfig) {
++    static bool diagnostics_started = false;
++    if (diagnostics_started || !IsRecoveryMode() ||
++        access("/cetus-recovery-init-diagnostics", F_OK) != 0)
++        return;
++
++    std::string build_id;
++    android::base::ReadFileToString("/cetus-recovery-init-diagnostics", &build_id);
++    LOG(INFO) << "Cetus dedicated first-stage init build=" << build_id;
++
++    std::string log_block;
++    {
++        std::error_code error;
++        fs::directory_iterator blocks("/sys/class/block", error);
++        if (error) {
++            LOG(WARNING) << "Cetus first-stage block enumeration unavailable: " << error.message();
++            return;
++        }
++        for (const auto& block : blocks) {
++            std::string uevent;
++            if (!android::base::ReadFileToString((block.path() / "uevent").string(), &uevent)) {
++                continue;
++            }
++            if (uevent.find("PARTNAME=log\n") == std::string::npos) continue;
++            log_block = "/dev/block/" + block.path().filename().string();
++            break;
++        }
++    }
++    if (log_block.empty()) {
++        LOG(ERROR) << "Cetus first-stage could not resolve the log PARTNAME to a block node";
++        return;
++    }
++    {
++        BlockDevInitializer devices;
++        if (!devices.InitDevices({"log"})) {
++            LOG(ERROR) << "Cetus first-stage log partition is unavailable";
++            return;
++        }
++    }
++    mkdir("/log", 0755);
++    if (mount(log_block.c_str(), "/log", "ext4", MS_NOSUID | MS_NODEV, nullptr) != 0 &&
++        errno != EBUSY) {
++        PLOG(ERROR) << "Cetus first-stage log mount failed";
++        return;
++    }
++    if (mkdir("/log/twrp", 0755) != 0 && errno != EEXIST) {
++        PLOG(ERROR) << "Cetus first-stage TWRP log directory failed";
++        return;
++    }
++    std::string boot_id;
++    android::base::ReadFileToString("/proc/sys/kernel/random/boot_id", &boot_id);
++    boot_id.erase(boot_id.find_last_not_of("\r\n") + 1);
++    if (boot_id.empty()) {
++        LOG(ERROR) << "Cetus first-stage boot identity is unavailable";
++        return;
++    }
++    const std::string session = "/log/twrp/" + boot_id;
++    if (mkdir(session.c_str(), 0755) != 0 && errno != EEXIST) {
++        PLOG(ERROR) << "Cetus first-stage log session directory failed";
++        return;
++    }
++
++    // Keep these small identity records even when large-log writes are suspended.
++    android::base::WriteStringToFile(build_id, session + "/build.txt", 0600, 0, 0);
++    android::base::WriteStringToFile(boot_id + "\n", session + "/boot_id", 0600, 0, 0);
++    android::base::WriteStringToFile(cmdline, session + "/cmdline", 0600, 0, 0);
++    android::base::WriteStringToFile(bootconfig, session + "/bootconfig", 0600, 0, 0);
++    const std::string latest_tmp = "/log/twrp/.latest-" + boot_id;
++    if (symlink(boot_id.c_str(), latest_tmp.c_str()) != 0) {
++        PLOG(WARNING) << "Cetus first-stage latest link creation failed";
++    } else if (rename(latest_tmp.c_str(), "/log/twrp/latest") != 0) {
++        // Atomic rename preserves a real latest directory on failure.
++        PLOG(WARNING) << "Cetus first-stage latest link update failed";
++        unlink(latest_tmp.c_str());
++    }
++
++    // The logger only opens an existing init.log, so backfill must create it first.
++    // O_EXCL also prevents the second call from copying /dev logs over this session.
++    int early_fd = TEMP_FAILURE_RETRY(
++            open((session + "/init.log").c_str(),
++                 O_WRONLY | O_CREAT | O_EXCL | O_DSYNC | O_CLOEXEC | O_NOFOLLOW, 0600));
++    if (early_fd >= 0) {
++        std::string early_log;
++        struct statvfs space = {};
++        constexpr uint64_t kMinimumFree = 1024 * 1024;
++        constexpr size_t kInitLogLimit = 2 * 1024 * 1024;
++        if (fstatvfs(early_fd, &space) == 0 &&
++            static_cast<uint64_t>(space.f_bavail) * space.f_frsize > kMinimumFree &&
++            android::base::ReadFileToString("/dev/cetus-init-stages.log", &early_log)) {
++            size_t available =
++                    static_cast<uint64_t>(space.f_bavail) * space.f_frsize - kMinimumFree;
++            size_t bytes = std::min({early_log.size(), kInitLogLimit, available});
++            if (!android::base::WriteFully(early_fd, early_log.data() + early_log.size() - bytes,
++                                           bytes)) {
++                PLOG(ERROR) << "Cetus first-stage early log persistence failed";
++            }
++        }
++        close(early_fd);
++    } else if (errno != EEXIST) {
++        PLOG(ERROR) << "Cetus first-stage init log creation failed";
++    }
++    LOG(INFO) << "Cetus first stage retained the dedicated recovery ramdisk, boot_id=" << boot_id;
++    sync();
++
++    // Directory descriptors survive root/mount changes made by later init stages.
++    android::base::unique_fd session_fd(
++            TEMP_FAILURE_RETRY(open(session.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
++    android::base::unique_fd dev_fd(
++            TEMP_FAILURE_RETRY(open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
++    if (session_fd < 0 || dev_fd < 0) {
++        PLOG(ERROR) << "Cetus first-stage collector directory open failed";
++        return;
++    }
++    const char* request = "/log/recovery/cetus-test-bootloader-fallback";
++    const std::string claimed_request = session + "/cetus-init-watchdog.request";
++    bool armed = rename(request, claimed_request.c_str()) == 0;
++    pid_t child = fork();
++    if (child == 0) RunCetusInitDiagnostics(session_fd.get(), dev_fd.get(), armed);
++    if (child < 0) {
++        PLOG(ERROR) << "Cetus first-stage collector fork failed";
++        if (armed) rename(claimed_request.c_str(), request);
++        return;
++    }
++    diagnostics_started = true;
+ }
+ 
+ }  // namespace
+@@ -262,6 +469,7 @@
+     // Now that tmpfs is mounted on /dev and we have /dev/kmsg, we can actually
+     // talk to the outside world...
+     InitKernelLogging(argv);
++    StartCetusInitDiagnostics(cmdline, bootconfig);
+ 
+     if (!errors.empty()) {
+         for (const auto& [error_string, error_errno] : errors) {
+@@ -287,14 +495,20 @@
+ 
+     boot_clock::time_point module_start_time = boot_clock::now();
+     int module_count = 0;
++    LOG(INFO) << "Cetus first-stage module load starting, recovery=" << IsRecoveryMode()
++              << " force_normal=" << ForceNormalBoot(cmdline, bootconfig);
+     if (!LoadKernelModules(IsRecoveryMode() && !ForceNormalBoot(cmdline, bootconfig), want_console,
+                            module_count)) {
+-        if (want_console != FirstStageConsoleParam::DISABLED) {
++        if (IsRecoveryMode() && access("/cetus-recovery-init-diagnostics", F_OK) == 0) {
++            LOG(ERROR) << "Cetus first-stage module load incomplete, continuing to diagnostics";
++        } else if (want_console != FirstStageConsoleParam::DISABLED) {
+             LOG(ERROR) << "Failed to load kernel modules, starting console";
+         } else {
+             LOG(FATAL) << "Failed to load kernel modules";
+         }
+     }
++    LOG(INFO) << "Cetus first-stage module load finished, count=" << module_count;
++    StartCetusInitDiagnostics(cmdline, bootconfig);
+     if (module_count > 0) {
+         auto module_elapse_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+                 boot_clock::now() - module_start_time);
+@@ -384,6 +598,8 @@
+     dup2(fd, STDOUT_FILENO);
+     dup2(fd, STDERR_FILENO);
+     close(fd);
++    LOG(INFO) << "Cetus first stage entering selinux_setup";
++    sync();
+     execv(path, const_cast<char**>(args));
+ 
+     // execv() only returns if an error happened, in which case we
+--- a/init/util.cpp
++++ b/init/util.cpp
+@@ -25,11 +25,15 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/file.h>
+ #include <sys/socket.h>
++#include <sys/statvfs.h>
+ #include <sys/un.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <cstdint>
+ #include <thread>
+ 
+ #include <android-base/file.h>
+@@ -740,6 +744,60 @@
+ void InitKernelLogging(char** argv) {
+     SetFatalRebootTarget();
+     android::base::InitLogging(argv, &android::base::KernelLogger, InitAborter);
++#ifdef INIT_FULL_SOURCES
++    if (access("/cetus-recovery-init-diagnostics", F_OK) == 0) {
++        static const std::string boot_id = [] {
++            std::string value;
++            android::base::ReadFileToString("/proc/sys/kernel/random/boot_id", &value);
++            value.erase(value.find_last_not_of("\r\n") + 1);
++            return value.empty() ? std::string("unknown") : value;
++        }();
++        static const std::string boot_log = "/log/twrp/" + boot_id + "/init.log";
++        android::base::SetLogger([](android::base::LogId id, android::base::LogSeverity severity,
++                                    const char* tag, const char* file, unsigned int line,
++                                    const char* message) {
++            android::base::KernelLogger(id, severity, tag, file, line, message);
++            timespec now = {};
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            const std::string record =
++                    "boot=" + boot_id + " mono_ns=" +
++                    std::to_string(static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec) +
++                    " pid=" + std::to_string(getpid()) + " severity=" + std::to_string(severity) +
++                    " " + (tag ? tag : "init") + " " + message + "\n";
++            for (const char* path : {"/dev/cetus-init-stages.log", boot_log.c_str()}) {
++                const bool persistent = path == boot_log;
++                const off_t limit = (persistent ? 2 : 8) * 1024 * 1024;
++                // Persistent logs are created/backfilled once by first-stage init.
++                const int flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW |
++                                  (persistent ? O_DSYNC : O_CREAT);
++                int fd = TEMP_FAILURE_RETRY(open(path, flags, 0600));
++                if (fd < 0) continue;
++                if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
++                    close(fd);
++                    continue;
++                }
++                struct stat info = {};
++                if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
++                    info.st_size >= limit) {
++                    close(fd);
++                    continue;
++                }
++                size_t bytes = std::min(record.size(), static_cast<size_t>(limit - info.st_size));
++                struct statvfs space = {};
++                constexpr uint64_t kMinimumFree = 1024 * 1024;
++                if (persistent && (fstatvfs(fd, &space) != 0 ||
++                                   static_cast<uint64_t>(space.f_bavail) * space.f_frsize <
++                                           kMinimumFree + bytes)) {
++                    close(fd);
++                    continue;
++                }
++                android::base::WriteFully(fd, record.data(), bytes);
++                if (!persistent && severity >= android::base::ERROR) fdatasync(fd);
++                close(fd);
++            }
++        });
++    }
++#endif
+ }
+ 
+ bool IsRecoveryMode() {
+--- a/init/selinux.cpp
++++ b/init/selinux.cpp
+@@ -755,7 +755,9 @@
+         snapuserd_helper->StartTransition();
+     }
+ 
++    LOG(INFO) << "Cetus SELinux policy read, size=" << policy.size();
+     LoadSelinuxPolicy(policy);
++    LOG(INFO) << "Cetus SELinux policy loaded";
+ 
+     if (snapuserd_helper) {
+         // Before enforcing, finish the pending snapuserd transition.
+@@ -764,6 +766,7 @@
+     }
+ 
+     SelinuxSetEnforcement();
++    LOG(INFO) << "Cetus SELinux enforcement configured";
+ 
+     // We're in the kernel domain and want to transition to the init domain.  File systems that
+     // store SELabels in their xattrs, such as ext4 do not need an explicit restorecon here,
+@@ -777,6 +780,8 @@
+ 
+     const char* path = "/system/bin/init";
+     const char* args[] = {path, "second_stage", nullptr};
++    LOG(INFO) << "Cetus SELinux setup entering second_stage";
++    sync();
+     execv(path, const_cast<char**>(args));
+ 
+     // execv() only returns if an error happened, in which case we

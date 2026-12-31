@@ -1,0 +1,10 @@
+--- a/fs_mgr/tools/Android.bp
++++ b/fs_mgr/tools/Android.bp
+@@ -20,6 +20,7 @@
+ 
+ cc_binary {
+     name: "dmctl",
++    recovery_available: true,
+     srcs: ["dmctl.cpp"],
+ 
+     static_libs: [

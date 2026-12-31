@@ -1,0 +1,198 @@
+OrangeFox Android 12.1 image hooks for the Cetus-patched build/make tree.
+Adapted from OrangeFox/sync 970a16d68fdf874e9d42cf7c2a5abec55d7cbc7c,
+patches/patch-manifest-fox_12.1.diff, for vendor/recovery
+30603797350f7cf469a43fed97901d41adbb346c.
+Apply with -p1 from build/make after twrp-build-make-init.patch.
+The Cetus static init copy remains in the recovery ramdisk recipe.
+The preprocessing hook runs after base ramdisk assembly and before file lists.
+The Cetus postprocessing exports are expanded in each hook recipe.
+
+diff --git a/core/Makefile b/core/Makefile
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -1194,6 +1194,41 @@
+ 	$(call pretty,"Target vendor_boot image: $@")
+ 	$(MKBOOTIMG) $(INTERNAL_VENDOR_BOOTIMAGE_ARGS) $(BOARD_MKBOOTIMG_ARGS) --vendor_ramdisk $(INTERNAL_VENDOR_RAMDISK_TARGET) $(INTERNAL_VENDOR_RAMDISK_FRAGMENT_ARGS) --vendor_boot $@
+ 	$(call assert-max-image-size,$@,$(BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE))
++endif
++
++# OrangeFox vendor_boot image postprocessing.
++ifneq ($(NOT_ORANGEFOX),1)
++	export TARGET_PRODUCT="$(TARGET_PRODUCT)" OUT="$(abspath $(PRODUCT_OUT))"; \
++	$(CETUS_ORANGEFOX_POSTPROCESS_EXPORTS) \
++	mkdir -p /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT))) && \
++	export > /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT)))/fox_env.sh && \
++	$(BASH) $(FOX_VENDOR) FOX_VENDOR_CMD="Fox_After_Recovery_Image" \
++	FOX_MANIFEST_VER="12.1" \
++	BOARD_BOOT_HEADER_VERSION="$(BOARD_BOOT_HEADER_VERSION)" \
++	TARGET_ARCH="$(TARGET_ARCH)" \
++	TARGET_RECOVERY_ROOT_OUT="$(TARGET_RECOVERY_ROOT_OUT)" \
++	TARGET_VENDOR_RAMDISK_OUT="$(TARGET_VENDOR_RAMDISK_OUT)" \
++	MKBOOTIMG="$(MKBOOTIMG)" \
++	MKBOOTFS="$(MKBOOTFS)" \
++	INTERNAL_RECOVERYIMAGE_ARGS='"$(INTERNAL_RECOVERYIMAGE_ARGS)"' \
++	INTERNAL_MKBOOTIMG_VERSION_ARGS="$(INTERNAL_MKBOOTIMG_VERSION_ARGS)" \
++	BOARD_MKBOOTIMG_ARGS='"$(BOARD_MKBOOTIMG_ARGS)"' \
++	TARGET_OUT="$(TARGET_OUT)" \
++	RECOVERY_RAMDISK_COMPRESSOR="$(COMPRESSION_COMMAND)" \
++	INSTALLED_RECOVERYIMAGE_TARGET="$(INSTALLED_RECOVERYIMAGE_TARGET)" \
++	INSTALLED_BOOTIMAGE_TARGET="$(INSTALLED_BOOTIMAGE_TARGET)" \
++	BOARD_BOOTIMAGE_PARTITION_SIZE=$(BOARD_BOOTIMAGE_PARTITION_SIZE) \
++	BOARD_RECOVERYIMAGE_PARTITION_SIZE=$(BOARD_RECOVERYIMAGE_PARTITION_SIZE) \
++	BOARD_USES_RECOVERY_AS_BOOT=$(BOARD_USES_RECOVERY_AS_BOOT) \
++	INTERNAL_KERNEL_CMDLINE="$(INTERNAL_KERNEL_CMDLINE)" \
++	vendor_ramdisk="$(INTERNAL_VENDOR_RAMDISK_TARGET)" \
++	INSTALLED_VENDOR_BOOTIMAGE_TARGET="$(INSTALLED_VENDOR_BOOTIMAGE_TARGET)" \
++	BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE=$(BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE) \
++	INTERNAL_VENDOR_BOOTIMAGE_ARGS='"$(INTERNAL_VENDOR_BOOTIMAGE_ARGS)"' \
++	BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT=$(BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT) \
++	BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT=$(BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT) \
++	recovery_uncompressed_ramdisk="$(recovery_uncompressed_ramdisk)" \
++	recovery_ramdisk="$(recovery_ramdisk)"
+ endif
+ endif # BUILDING_VENDOR_BOOT_IMAGE
+ 
+@@ -2266,6 +2301,37 @@
+ 	$(if $(strip $(recovery_wipe)), \
+ 	  cp -f $(recovery_wipe) $(TARGET_RECOVERY_ROOT_OUT)/system/etc/recovery.wipe)
+ 	ln -sf prop.default $(TARGET_RECOVERY_ROOT_OUT)/default.prop
++
++# OrangeFox recovery ramdisk preprocessing.
++ifneq ($(NOT_ORANGEFOX),1)
++	export TARGET_PRODUCT="$(TARGET_PRODUCT)" OUT="$(abspath $(PRODUCT_OUT))"; \
++	$(CETUS_ORANGEFOX_POSTPROCESS_EXPORTS) \
++	mkdir -p /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT))) && \
++	export > /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT)))/fox_env.sh && \
++	$(BASH) $(FOX_VENDOR) FOX_VENDOR_CMD="Fox_Before_Recovery_Image" \
++	FOX_MANIFEST_VER="12.1" \
++	BOARD_BOOT_HEADER_VERSION="$(BOARD_BOOT_HEADER_VERSION)" \
++	TARGET_ARCH="$(TARGET_ARCH)" \
++	TARGET_RECOVERY_ROOT_OUT="$(TARGET_RECOVERY_ROOT_OUT)" \
++	TARGET_VENDOR_RAMDISK_OUT="$(TARGET_VENDOR_RAMDISK_OUT)" \
++	MKBOOTIMG="$(MKBOOTIMG)" \
++	MKBOOTFS="$(MKBOOTFS)" \
++	INTERNAL_RECOVERYIMAGE_ARGS='"$(INTERNAL_RECOVERYIMAGE_ARGS)"' \
++	INTERNAL_MKBOOTIMG_VERSION_ARGS="$(INTERNAL_MKBOOTIMG_VERSION_ARGS)" \
++	BOARD_MKBOOTIMG_ARGS='"$(BOARD_MKBOOTIMG_ARGS)"' \
++	TARGET_OUT="$(TARGET_OUT)" \
++	RECOVERY_RAMDISK_COMPRESSOR="$(COMPRESSION_COMMAND)" \
++	INSTALLED_RECOVERYIMAGE_TARGET="$(INSTALLED_RECOVERYIMAGE_TARGET)" \
++	BOARD_BOOTIMAGE_PARTITION_SIZE=$(BOARD_BOOTIMAGE_PARTITION_SIZE) \
++	BOARD_RECOVERYIMAGE_PARTITION_SIZE=$(BOARD_RECOVERYIMAGE_PARTITION_SIZE) \
++	BOARD_USES_RECOVERY_AS_BOOT=$(BOARD_USES_RECOVERY_AS_BOOT) \
++	INTERNAL_KERNEL_CMDLINE="$(INTERNAL_KERNEL_CMDLINE)" \
++	BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT=$(BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT) \
++	BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT=$(BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT) \
++	recovery_uncompressed_ramdisk="$(recovery_uncompressed_ramdisk)" \
++	recovery_ramdisk="$(recovery_ramdisk)"
++endif
++
+ 	cd $(TARGET_RECOVERY_ROOT_OUT) && touch ramdisk-files.txt && touch ramdisk-files.sha256sum && find . | sed "s/.\///" | sed "/lib\/modules\//d" > ramdisk-files.txt
+ 	cd $(TARGET_RECOVERY_ROOT_OUT) && find -type f | sed "s/.\/ramdisk-files.sha256sum//" | sed "/lib\/modules/d" | sed "/prop.default/d" | xargs sha256sum > ramdisk-files.sha256sum
+ 	$(BOARD_RECOVERY_IMAGE_PREPARE)
+@@ -2340,6 +2406,36 @@
+ $(INSTALLED_BOOTIMAGE_TARGET): $(recoveryimage-deps)
+ 	$(call pretty,"Target boot image from recovery: $@")
+ 	$(call build-recoveryimage-target, $@, $(PRODUCT_OUT)/$(subst .img,,$(subst boot,kernel,$(notdir $@))))
++
++# OrangeFox recovery-as-boot image postprocessing.
++ifneq ($(NOT_ORANGEFOX),1)
++	export TARGET_PRODUCT="$(TARGET_PRODUCT)" OUT="$(abspath $(PRODUCT_OUT))"; \
++	$(CETUS_ORANGEFOX_POSTPROCESS_EXPORTS) \
++	mkdir -p /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT))) && \
++	export > /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT)))/fox_env.sh && \
++	$(BASH) $(FOX_VENDOR) FOX_VENDOR_CMD="Fox_After_Recovery_Image" \
++	FOX_MANIFEST_VER="12.1" \
++	BOARD_BOOT_HEADER_VERSION="$(BOARD_BOOT_HEADER_VERSION)" \
++	TARGET_ARCH="$(TARGET_ARCH)" \
++	TARGET_RECOVERY_ROOT_OUT="$(TARGET_RECOVERY_ROOT_OUT)" \
++	TARGET_VENDOR_RAMDISK_OUT="$(TARGET_VENDOR_RAMDISK_OUT)" \
++	MKBOOTIMG="$(MKBOOTIMG)" \
++	MKBOOTFS="$(MKBOOTFS)" \
++	INTERNAL_RECOVERYIMAGE_ARGS='"$(INTERNAL_RECOVERYIMAGE_ARGS)"' \
++	INTERNAL_MKBOOTIMG_VERSION_ARGS="$(INTERNAL_MKBOOTIMG_VERSION_ARGS)" \
++	BOARD_MKBOOTIMG_ARGS='"$(BOARD_MKBOOTIMG_ARGS)"' \
++	TARGET_OUT="$(TARGET_OUT)" \
++	RECOVERY_RAMDISK_COMPRESSOR="$(COMPRESSION_COMMAND)" \
++	INSTALLED_RECOVERYIMAGE_TARGET="$(INSTALLED_RECOVERYIMAGE_TARGET)" \
++	INSTALLED_BOOTIMAGE_TARGET="$(INSTALLED_BOOTIMAGE_TARGET)" \
++	BOARD_BOOTIMAGE_PARTITION_SIZE=$(BOARD_BOOTIMAGE_PARTITION_SIZE) \
++	BOARD_RECOVERYIMAGE_PARTITION_SIZE=$(BOARD_RECOVERYIMAGE_PARTITION_SIZE) \
++	BOARD_USES_RECOVERY_AS_BOOT=$(BOARD_USES_RECOVERY_AS_BOOT) \
++	INTERNAL_KERNEL_CMDLINE="$(INTERNAL_KERNEL_CMDLINE)" \
++	recovery_uncompressed_ramdisk="$(recovery_uncompressed_ramdisk)" \
++	recovery_ramdisk="$(recovery_ramdisk)"
++endif
++
+ endif # BOARD_USES_RECOVERY_AS_BOOT
+ 
+ ifndef BOARD_CUSTOM_BOOTIMG_MK
+@@ -2369,6 +2465,37 @@
+ 
+ .PHONY: recoveryimage
+ recoveryimage: $(INSTALLED_RECOVERYIMAGE_TARGET) $(RECOVERY_RESOURCE_ZIP)
++
++# OrangeFox standalone recovery image postprocessing.
++ifneq ($(NOT_ORANGEFOX),1)
++ifneq ($(BOARD_USES_RECOVERY_AS_BOOT),true)
++	export TARGET_PRODUCT="$(TARGET_PRODUCT)" OUT="$(abspath $(PRODUCT_OUT))"; \
++	$(CETUS_ORANGEFOX_POSTPROCESS_EXPORTS) \
++	mkdir -p /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT))) && \
++	export > /tmp/$(word 2,$(subst _, ,$(TARGET_PRODUCT)))/fox_env.sh && \
++	$(BASH) $(FOX_VENDOR) FOX_VENDOR_CMD="Fox_After_Recovery_Image" \
++	FOX_MANIFEST_VER="12.1" \
++	BOARD_BOOT_HEADER_VERSION="$(BOARD_BOOT_HEADER_VERSION)" \
++	TARGET_ARCH="$(TARGET_ARCH)" \
++	TARGET_RECOVERY_ROOT_OUT="$(TARGET_RECOVERY_ROOT_OUT)" \
++	TARGET_VENDOR_RAMDISK_OUT="$(TARGET_VENDOR_RAMDISK_OUT)" \
++	MKBOOTIMG="$(MKBOOTIMG)" \
++	MKBOOTFS="$(MKBOOTFS)" \
++	INTERNAL_RECOVERYIMAGE_ARGS='"$(INTERNAL_RECOVERYIMAGE_ARGS)"' \
++	INTERNAL_MKBOOTIMG_VERSION_ARGS="$(INTERNAL_MKBOOTIMG_VERSION_ARGS)" \
++	BOARD_MKBOOTIMG_ARGS='"$(BOARD_MKBOOTIMG_ARGS)"' \
++	TARGET_OUT="$(TARGET_OUT)" \
++	RECOVERY_RAMDISK_COMPRESSOR="$(COMPRESSION_COMMAND)" \
++	INSTALLED_RECOVERYIMAGE_TARGET="$(INSTALLED_RECOVERYIMAGE_TARGET)" \
++	INSTALLED_BOOTIMAGE_TARGET="$(INSTALLED_BOOTIMAGE_TARGET)" \
++	BOARD_BOOTIMAGE_PARTITION_SIZE=$(BOARD_BOOTIMAGE_PARTITION_SIZE) \
++	BOARD_RECOVERYIMAGE_PARTITION_SIZE=$(BOARD_RECOVERYIMAGE_PARTITION_SIZE) \
++	BOARD_USES_RECOVERY_AS_BOOT=$(BOARD_USES_RECOVERY_AS_BOOT) \
++	INTERNAL_KERNEL_CMDLINE="$(INTERNAL_KERNEL_CMDLINE)" \
++	recovery_uncompressed_ramdisk="$(recovery_uncompressed_ramdisk)" \
++	recovery_ramdisk="$(recovery_ramdisk)"
++endif
++endif
+ 
+ ifneq ($(BOARD_NAND_PAGE_SIZE),)
+ $(error MTD device is no longer supported and thus BOARD_NAND_PAGE_SIZE is deprecated.)
+diff --git a/core/config.mk b/core/config.mk
+--- a/core/config.mk
++++ b/core/config.mk
+@@ -606,6 +606,12 @@
+ # Path to tools.jar
+ HOST_JDK_TOOLS_JAR := $(ANDROID_JAVA8_HOME)/lib/tools.jar
+ 
++# OrangeFox image processing.
++ifneq ($(NOT_ORANGEFOX),1)
++  FOX_VENDOR := vendor/recovery/OrangeFox_A12.sh
++  BASH := bash
++endif
++
+ APICHECK_COMMAND := $(JAVA) -Xmx4g -jar $(APICHECK) --no-banner --compatible-output=no
+ 
+ # Boolean variable determining if the allow list for compatible properties is enabled
+diff --git a/envsetup.sh b/envsetup.sh
+--- a/envsetup.sh
++++ b/envsetup.sh
+@@ -1873,3 +1873,11 @@
+ export ANDROID_BUILD_TOP=$(gettop)
+ 
+ . $ANDROID_BUILD_TOP/vendor/twrp/build/envsetup.sh
++
++# Select the OrangeFox image hooks when the recovery source is OrangeFox.
++export FOX_MANIFEST_ROOT="$ANDROID_BUILD_TOP"
++if [ -z "$NOT_ORANGEFOX" ] &&
++        [ ! -f "$FOX_MANIFEST_ROOT/bootable/recovery/orangefox_defaults.go" ] &&
++        [ ! -f "$FOX_MANIFEST_ROOT/bootable/recovery/orangefox.mk" ]; then
++    export NOT_ORANGEFOX=1
++fi

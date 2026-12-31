@@ -1,0 +1,101 @@
+Subject: [PATCH] TeamWin: keep Cetus factory FBE data locked during bring-up
+
+Base-commit: 5c3d206a5eeb3d446bcda8248a405a4b278bab5c
+SPDX-License-Identifier: GPL-3.0-or-later
+
+diff --git a/partition.cpp b/partition.cpp
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -681,9 +681,32 @@
+ 	wipe_exclusions.add_absolute_dir(path);
+ }
+ 
++// Cetus retains factory FBE. A mountable metadata layer is not proof that
++// credential-encrypted files are available. Do not initialize /data/media.
++static bool CetusFbePending() {
++#if defined(TW_INCLUDE_CRYPTO) && defined(TW_INCLUDE_FBE)
++	return access("/cetus-recovery-init-diagnostics", F_OK) == 0;
++#else
++	return false;
++#endif
++}
++
+ void TWPartition::Setup_Data_Partition(bool Display_Error) {
+ 	if (Mount_Point != "/data")
+ 		return;
++
++	if (CetusFbePending()) {
++		Can_Be_Encrypted = true;
++		Is_FBE = true;
++		Is_Encrypted = true;
++		Is_Decrypted = false;
++		DataManager::SetValue(TW_IS_FBE, 1);
++		DataManager::SetValue(TW_IS_ENCRYPTED, 1);
++		DataManager::SetValue(TW_IS_DECRYPTED, 0);
++		DataManager::SetValue(TW_CRYPTO_PWTYPE, 0);
++		LOGINFO("Cetus TeamWin: factory FBE pending; /data remains locked\n");
++		return;
++	}
+ 
+ 	// Ensure /data is not mounted as tmpfs for qcom hardware decrypt
+ 	UnMount(false);
+@@ -1256,6 +1279,8 @@
+ }
+ 
+ void TWPartition::Setup_Data_Media() {
++	if (Mount_Point == "/data" && CetusFbePending())
++		return;
+ 	LOGINFO("Setting up '%s' as data/media emulated storage.\n", Mount_Point.c_str());
+ 	if (Storage_Name.empty() || Storage_Name == "Data")
+ 		Storage_Name = "Internal Storage";
+@@ -1584,6 +1609,8 @@
+ }
+ 
+ bool TWPartition::Mount(bool Display_Error) {
++	if (Mount_Point == "/data" && CetusFbePending())
++		return false;
+ 	int exfat_mounted = 0;
+ 	unsigned int flags = Mount_Flags;
+ 
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -585,6 +585,10 @@
+ 
+ void TWPartitionManager::Decrypt_Data() {
+ 	#ifdef TW_INCLUDE_CRYPTO
++#ifdef TW_INCLUDE_FBE
++	if (access("/cetus-recovery-init-diagnostics", F_OK) == 0)
++		return;
++#endif
+ 	TWPartition* Decrypt_Data = Find_Partition_By_Path("/data");
+ 	if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
+ 		Set_Crypto_State();
+@@ -2105,6 +2109,12 @@
+ 
+ int TWPartitionManager::Decrypt_Device(string Password, int user_id) {
+ #ifdef TW_INCLUDE_CRYPTO
++#ifdef TW_INCLUDE_FBE
++	if (access("/cetus-recovery-init-diagnostics", F_OK) == 0) {
++		LOGINFO("Cetus TeamWin: FBE unlock unavailable in this recovery\n");
++		return -1;
++	}
++#endif
+ 	char crypto_blkdev[PROPERTY_VALUE_MAX];
+ 	std::vector<TWPartition*>::iterator iter;
+ 
+diff --git a/twrp.cpp b/twrp.cpp
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -223,7 +223,10 @@
+ 	LOGINFO("Backup of TWRP ramdisk done.\n");
+ #endif
+ #ifdef TW_INCLUDE_CRYPTO
+-	android::keystore::copySqliteDb();
++#ifdef TW_INCLUDE_FBE
++	if (access("/cetus-recovery-init-diagnostics", F_OK) != 0)
++#endif
++		android::keystore::copySqliteDb();
+ #endif
+ 	Decrypt_Page(skip_decryption, datamedia);
+ 

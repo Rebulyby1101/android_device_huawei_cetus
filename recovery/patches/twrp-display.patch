@@ -1,0 +1,42 @@
+Subject: [PATCH] cetus: preserve the atomic blank state and cap restored brightness
+Base-commit: 5c3d206a5eeb3d446bcda8248a405a4b278bab5c
+
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 99ebd28..9292f82 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -903,6 +903,11 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+ }
+ 
+ static GRSurface* drm_flip(minui_backend* backend __unused) {
++    // Do not submit a framebuffer update to the disabled atomic pipeline.
++    // drm_blank changes this flag only after a successful modeset.
++    if (current_blank_state)
++        return draw_buf;
++
+     memcpy(drm_surfaces[current_buffer]->base.data,
+             draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+     update_plane_fb();
+diff --git a/twrp-functions.cpp b/twrp-functions.cpp
+index 1a404c6..bc2ca1a 100644
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -1133,7 +1133,17 @@ bool TWFunc::Create_Dir_Recursive(const std::string& path, mode_t mode, uid_t ui
+ 
+ int TWFunc::Set_Brightness(std::string brightness_value)
+ {
+-	int result = -1;
++#ifdef TW_MAX_BRIGHTNESS
++	// A saved setting from another recovery can exceed this panel's maximum.
++	char* end = nullptr;
++	errno = 0;
++	const long level = strtol(brightness_value.c_str(), &end, 10);
++	if (errno == ERANGE || end == brightness_value.c_str() || *end != '\0' || level < 0)
++		return -1;
++	if (level > TW_MAX_BRIGHTNESS)
++		brightness_value = std::to_string(TW_MAX_BRIGHTNESS);
++#endif
++	bool result = false;
+ 	std::string secondary_brightness_file;
+ 
+ 	if (DataManager::GetIntValue("tw_has_brightnesss_file")) {

@@ -173,22 +173,49 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/Authentica
                      mBiometricManager.resetLockoutTimeBound(getToken(),
                              getContext().getOpPackageName(),
 diff --git a/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java b/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java
+index 5f16fe6..94c5259 100644
 --- a/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/aidl/AidlResponseHandler.java
-@@ -202,6 +202,13 @@
-                 true /* authenticated */, byteList));
+@@ -45,6 +45,7 @@
+ 
+ import java.util.ArrayList;
+ import java.util.function.Consumer;
++import java.util.function.IntConsumer;
+ 
+ /**
+  * Response handler for the {@link ISessionCallback} HAL AIDL interface.
+@@ -163,6 +164,17 @@
+         });
      }
  
++    /** Capture the Huawei operation's client before posting its terminal error. */
++    public IntConsumer getHuaweiFaceErrorCallback() {
++        final BaseClientMonitor expectedClient = mScheduler.getCurrentClient();
++        return error -> mScheduler.getHandler().post(() -> {
++            if (expectedClient instanceof ErrorConsumer
++                    && mScheduler.getCurrentClient() == expectedClient) {
++                ((ErrorConsumer) expectedClient).onError(error, 0 /* vendorCode */);
++            }
++        });
++    }
++
+     @Override
+     public void onEnrollmentProgress(int enrollmentId, int remaining) {
+         BaseClientMonitor client = mScheduler.getCurrentClient();
+@@ -200,6 +212,13 @@
+         }
+         handleResponse(AuthenticationConsumer.class, (c) -> c.onAuthenticated(face,
+                 true /* authenticated */, byteList));
++    }
++
 +    /** Receives a real vendor match from the Cetus Class 1 face adapter. */
 +    public void onHuaweiFaceAuthenticationSucceeded(int enrollmentId) {
 +        final Face face = new Face("", enrollmentId, mSensorId);
 +        handleResponse(FaceAuthenticationClient.class,
 +                client -> client.onHuaweiFaceAuthenticated(face));
-+    }
-+
+     }
+ 
      @Override
-     public void onAuthenticationFailed() {
-         final Face face = new Face("" /* name */, 0 /* faceId */, mSensorId);
 diff --git a/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java b/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java
 --- a/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient.java
@@ -286,9 +313,18 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/
              mCallback.onClientFinished(this, true /* success */);
          } catch (RemoteException e) {
 diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java
+index 7a574ce..2af1339 100644
 --- a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.java
-@@ -30,9 +30,15 @@
+@@ -22,6 +22,7 @@
+ import com.android.server.biometrics.sensors.face.aidl.AidlResponseHandler;
+ 
+ import java.util.ArrayList;
++import java.util.function.IntConsumer;
+ 
+ /**
+  * Convert HIDL-specific callback interface {@link IBiometricsFaceClientCallback} to AIDL
+@@ -30,9 +31,15 @@
  public class HidlToAidlCallbackConverter extends IBiometricsFaceClientCallback.Stub {
  
      private final AidlResponseHandler mAidlResponseHandler;
@@ -304,7 +340,7 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/
      }
  
      @Override
-@@ -45,6 +51,16 @@
+@@ -45,6 +52,16 @@
      public void onAuthenticated(long deviceId, int faceId, int userId,
              ArrayList<Byte> token) {
          final boolean authenticated = faceId != 0;
@@ -321,26 +357,42 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/
          byte[] hardwareAuthToken = new byte[token.size()];
  
          for (int i = 0; i < token.size(); i++) {
+@@ -63,6 +80,10 @@
+     public void onAcquired(long deviceId, int userId, int acquiredInfo,
+             int vendorCode) {
+         mAidlResponseHandler.onAcquired(acquiredInfo, vendorCode);
++    }
++
++    IntConsumer getHuaweiFaceErrorCallback() {
++        return mAidlResponseHandler.getHuaweiFaceErrorCallback();
+     }
+ 
+     @Override
 diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java
+index 20e42f8..3f597bb 100644
 --- a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapter.java
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,8 @@
  import android.os.UserManager;
  import android.util.Slog;
  
 +import com.android.internal.R;
++import com.android.internal.annotations.GuardedBy;
  import com.android.internal.annotations.VisibleForTesting;
  import com.android.server.biometrics.log.BiometricContext;
  import com.android.server.biometrics.log.BiometricLogger;
-@@ -53,6 +54,7 @@
+@@ -52,7 +54,9 @@
+ 
      private static final String TAG = "HidlToAidlSensorAdapter";
  
-     private IBiometricsFace mDaemon;
-+    private long mDaemonGeneration;
+-    private IBiometricsFace mDaemon;
++    private final Object mDaemonLock = new Object();
++    @GuardedBy("mDaemonLock") private IBiometricsFace mDaemon;
++    @GuardedBy("mDaemonLock") private long mDaemonGeneration;
      private AidlSession mSession;
      private int mCurrentUserId = UserHandle.USER_NULL;
      private final Runnable mInternalCleanupAndGetFeatureRunnable;
-@@ -110,8 +112,7 @@
+@@ -110,8 +114,7 @@
  
                      @Override
                      public void onHardwareUnavailable() {
@@ -350,7 +402,7 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/
                      }
                  } : aidlResponseHandlerCallback;
      }
-@@ -123,11 +124,14 @@
+@@ -123,11 +126,12 @@
  
      @Override
      public void serviceDied(long cookie) {
@@ -360,55 +412,136 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/
 -        mCurrentUserId = UserHandle.USER_NULL;
 -        onBinderDied();
 +        getHandler().post(() -> {
-+            if (cookie != mDaemonGeneration) {
-+                return;
++            if (clearDaemon(cookie)) {
++                Slog.d(TAG, "Face HAL died.");
++                onBinderDied();
 +            }
-+            Slog.d(TAG, "Face HAL died.");
-+            clearDaemon();
-+            onBinderDied();
 +        });
      }
  
      @Override
-@@ -207,7 +211,9 @@
-                 + getScheduler().getCurrentClient());
+@@ -172,12 +176,13 @@
+     }
  
-         try {
--            mDaemon = IBiometricsFace.getService();
-+            mDaemon = getContext().getResources().getBoolean(R.bool.config_huaweiFace)
-+                    ? new HuaweiFaceAdapter(getContext(), getHandler())
-+                    : IBiometricsFace.getService();
-         } catch (java.util.NoSuchElementException e) {
-             // Service doesn't exist or cannot be opened.
-             Slog.w(TAG, "NoSuchElementException", e);
-@@ -220,11 +226,29 @@
-             return null;
+     @NonNull AidlSession getSession() {
+-        if (mDaemon != null && mSession != null) {
+-            return mSession;
+-        } else {
+-            return mSession = new AidlSession(getContext(), this::getIBiometricsFace,
+-                    mCurrentUserId, getAidlResponseHandler());
+-        }
++        synchronized (mDaemonLock) {
++            if (mDaemon != null && mSession != null) {
++                return mSession;
++            }
++        }
++        return mSession = new AidlSession(getContext(), this::getIBiometricsFace,
++                mCurrentUserId, getAidlResponseHandler());
+     }
+ 
+     private AidlResponseHandler getAidlResponseHandler() {
+@@ -199,32 +204,83 @@
+             return testHal;
          }
  
--        mDaemon.asBinder().linkToDeath(this, 0 /* flags */);
-+        final long generation = ++mDaemonGeneration;
-+        final boolean linked = mDaemon instanceof HuaweiFaceAdapter
-+                ? ((HuaweiFaceAdapter) mDaemon).linkToVendorDeath(this, generation)
-+                : mDaemon.asBinder().linkToDeath(this, generation);
+-        if (mDaemon != null) {
+-            return mDaemon;
+-        }
+-
+-        Slog.d(TAG, "Face daemon was null, reconnecting, current operation: "
+-                + getScheduler().getCurrentClient());
+-
+-        try {
+-            mDaemon = IBiometricsFace.getService();
+-        } catch (java.util.NoSuchElementException e) {
+-            // Service doesn't exist or cannot be opened.
+-            Slog.w(TAG, "NoSuchElementException", e);
+-        } catch (RemoteException e) {
+-            Slog.e(TAG, "Failed to get face HAL", e);
+-        }
+-
+-        if (mDaemon == null) {
+-            Slog.w(TAG, "Face HAL not available");
++        final IBiometricsFace daemon;
++        final boolean linked;
++        synchronized (mDaemonLock) {
++            if (mDaemon != null) {
++                return mDaemon;
++            }
++
++            Slog.d(TAG, "Face daemon was null, reconnecting, current operation: "
++                    + getScheduler().getCurrentClient());
++
++            final long generation = ++mDaemonGeneration;
++            try {
++                daemon = createDaemon(generation);
++            } catch (java.util.NoSuchElementException e) {
++                // Service doesn't exist or cannot be opened.
++                Slog.w(TAG, "NoSuchElementException", e);
++                return null;
++            } catch (RemoteException e) {
++                Slog.e(TAG, "Failed to get face HAL", e);
++                return null;
++            }
++
++            if (daemon == null) {
++                Slog.w(TAG, "Face HAL not available");
++                return null;
++            }
++
++            linked = daemon instanceof HuaweiFaceAdapter
++                    ? ((HuaweiFaceAdapter) daemon).linkToVendorDeath(this, generation)
++                    : daemon.asBinder().linkToDeath(this, generation);
++            if (linked) {
++                mDaemon = daemon;
++            }
++        }
 +        if (!linked) {
 +            Slog.e(TAG, "Cannot watch face HAL death");
-+            clearDaemon();
-+            return null;
-+        }
++            if (daemon instanceof HuaweiFaceAdapter) {
++                ((HuaweiFaceAdapter) daemon).close();
++            }
+             return null;
+         }
+-
+-        mDaemon.asBinder().linkToDeath(this, 0 /* flags */);
  
          scheduleLoadAuthenticatorIds();
          mInternalCleanupAndGetFeatureRunnable.run();
-         return mDaemon;
+-        return mDaemon;
++        return daemon;
++    }
++
++    @VisibleForTesting
++    IBiometricsFace createDaemon(long generation) throws RemoteException {
++        return getContext().getResources().getBoolean(R.bool.config_huaweiFace)
++                ? new HuaweiFaceAdapter(getContext(), getHandler(),
++                        () -> clearDaemon(generation))
++                : IBiometricsFace.getService();
 +    }
 +
 +    private void clearDaemon() {
-+        if (mDaemon instanceof HuaweiFaceAdapter) {
-+            ((HuaweiFaceAdapter) mDaemon).close();
++        clearDaemon(-1);
++    }
++
++    @VisibleForTesting
++    boolean clearDaemon(long generation) {
++        final IBiometricsFace daemon;
++        synchronized (mDaemonLock) {
++            if (generation != -1 && generation != mDaemonGeneration) {
++                return false;
++            }
++            daemon = mDaemon;
++            mDaemon = null;
++            mDaemonGeneration++;
++            mSession = null;
++            mCurrentUserId = UserHandle.USER_NULL;
 +        }
-+        mDaemon = null;
-+        mSession = null;
-+        mCurrentUserId = UserHandle.USER_NULL;
-+        mDaemonGeneration++;
++        // Adapter shutdown takes its own monitor and posts camera work to the handler.
++        if (daemon instanceof HuaweiFaceAdapter) {
++            ((HuaweiFaceAdapter) daemon).close();
++        }
++        return true;
      }
  
      @VisibleForTesting void handleUserChanged(int newUserId) {
@@ -596,9 +729,10 @@ diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/
              }
 diff --git a/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java
 new file mode 100644
+index 0000000..41650a3
 --- /dev/null
 +++ b/services/core/java/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapter.java
-@@ -0,0 +1,906 @@
+@@ -0,0 +1,965 @@
 +/*
 + * Copyright (C) 2026 Codex
 + * SPDX-License-Identifier: Apache-2.0
@@ -623,10 +757,14 @@ new file mode 100644
 +import android.util.Slog;
 +import android.view.Surface;
 +
++import com.android.internal.annotations.VisibleForTesting;
++
 +import java.io.IOException;
 +import java.util.ArrayList;
 +import java.util.Arrays;
 +import java.util.HashSet;
++import java.util.function.IntConsumer;
++import java.util.function.LongSupplier;
 +
 +/** Adapts Cetus's two-dimensional face HAL to the legacy Class 1 face interface. */
 +final class HuaweiFaceAdapter extends IBiometricsFace.Stub {
@@ -642,12 +780,15 @@ new file mode 100644
 +    private static final int RELEASING = 5;
 +    private static final int ROLLING_BACK = 6;
 +    private static final long LIFECYCLE_TIMEOUT_MS = 5_000;
++    private static final long CANCEL_TIMEOUT_MS = 2_000;
 +    private static final long AUTH_TIMEOUT_MS = 30_000;
 +
 +    private final Context mContext;
 +    private final Handler mHandler;
 +    private final HuaweiFaceHal mHal;
 +    private final HuaweiFaceCamera mCamera;
++    private final Runnable mOnUnavailable;
++    private final LongSupplier mUptimeMillis;
 +    private final long mDeviceId;
 +    private IBiometricsFaceClientCallback mCallback;
 +    private int mCallbackUserId = UserHandle.USER_NULL;
@@ -667,6 +808,7 @@ new file mode 100644
 +        final int kind;
 +        final int userId;
 +        final IBiometricsFaceClientCallback callback;
++        final IntConsumer errorCallback;
 +        final ArrayList<Integer> templates;
 +        final ArrayList<Integer> removed = new ArrayList<>();
 +        final String owner;
@@ -680,13 +822,15 @@ new file mode 100644
 +        byte[] hat;
 +        Surface preview;
 +        long duration;
++        long cancelDeadline;
 +        Runnable timeout;
 +
 +        Operation(int kind, int userId, IBiometricsFaceClientCallback callback,
-+                ArrayList<Integer> templates) {
++                ArrayList<Integer> templates, IntConsumer errorCallback) {
 +            this.kind = kind;
 +            this.userId = userId;
 +            this.callback = callback;
++            this.errorCallback = errorCallback;
 +            this.templates = new ArrayList<>(templates);
 +            owner = kind == AUTHENTICATE ? "com.android.systemui" : "com.android.settings";
 +        }
@@ -697,10 +841,25 @@ new file mode 100644
 +    }
 +
 +    HuaweiFaceAdapter(Context context, Handler handler) throws RemoteException {
++        this(context, handler, () -> {});
++    }
++
++    HuaweiFaceAdapter(Context context, Handler handler, Runnable onUnavailable)
++            throws RemoteException {
++        this(context, handler, HuaweiFaceHal.connect(), null, onUnavailable,
++                SystemClock::uptimeMillis);
++    }
++
++    @VisibleForTesting
++    HuaweiFaceAdapter(Context context, Handler handler, HuaweiFaceHal hal,
++            HuaweiFaceCamera camera, Runnable onUnavailable, LongSupplier uptimeMillis)
++            throws RemoteException {
 +        mContext = context;
 +        mHandler = handler;
-+        mHal = HuaweiFaceHal.connect();
-+        mCamera = new HuaweiFaceCamera(context, handler, this::onImage,
++        mHal = hal;
++        mOnUnavailable = onUnavailable;
++        mUptimeMillis = uptimeMillis;
++        mCamera = camera != null ? camera : new HuaweiFaceCamera(context, handler, this::onImage,
 +                this::onCameraReady, this::onCameraError);
 +        mVendorCallback = new HuaweiFaceHal.Callback(handler, (event, first, second, third) -> {});
 +        mDeviceId = mHal.setNotify(mVendorCallback);
@@ -815,7 +974,8 @@ new file mode 100644
 +                || hat == null || hat.size() != 69 || disabledFeatures == null) {
 +            return Status.ILLEGAL_ARGUMENT;
 +        }
-+        final Operation operation = new Operation(ENROLL, mUserId, mCallback, mFaceIds);
++        final Operation operation = new Operation(ENROLL, mUserId, mCallback, mFaceIds,
++                getErrorCallback(mCallback, mUserId));
 +        operation.hat = toArray(hat);
 +        operation.attention = !disabledFeatures.contains(Feature.REQUIRE_ATTENTION);
 +        operation.duration = Math.min(timeoutSec, 75) * 1_000L;
@@ -832,7 +992,8 @@ new file mode 100644
 +        if (mFaceIds.size() != 1) {
 +            return Status.NOT_ENROLLED;
 +        }
-+        final Operation operation = new Operation(AUTHENTICATE, mUserId, mCallback, mFaceIds);
++        final Operation operation = new Operation(AUTHENTICATE, mUserId, mCallback, mFaceIds,
++                getErrorCallback(mCallback, mUserId));
 +        operation.attention = mAttentionRequired;
 +        operation.duration = AUTH_TIMEOUT_MS;
 +        queue(operation);
@@ -1088,9 +1249,12 @@ new file mode 100644
 +            // Report the actual committed template deletion to the framework.
 +            return Status.OK;
 +        }
-+        operation.canceled = true;
-+        operation.error = FaceError.CANCELED;
-+        mHandler.post(() -> cancelOperation(operation));
++        if (!operation.canceled) {
++            operation.canceled = true;
++            operation.error = FaceError.CANCELED;
++            startCancellationTimeout(operation);
++            mHandler.post(() -> cancelOperation(operation));
++        }
 +        return Status.OK;
 +    }
 +
@@ -1102,6 +1266,7 @@ new file mode 100644
 +    }
 +
 +    private void abort(Operation operation, int error) {
++        startCancellationTimeout(operation);
 +        operation.error = error;
 +        operation.matched = false;
 +        mCamera.stop();
@@ -1183,8 +1348,11 @@ new file mode 100644
 +        mOperation = null;
 +        publishLockout();
 +        if (operation.error != 0) {
-+            deliver(operation.callback, callback -> callback.onError(mDeviceId, operation.userId,
-+                    operation.error, 0));
++            if (operation.error == FaceError.HW_UNAVAILABLE) {
++                notifyUnavailable(operation.errorCallback);
++            } else {
++                operation.errorCallback.accept(operation.error);
++            }
 +        } else if (operation.kind == ENROLL) {
 +            if (operation.enrolledId <= 0) {
 +                throw new IllegalStateException("Enrollment ended without a template");
@@ -1239,7 +1407,8 @@ new file mode 100644
 +            }
 +            targets.removeIf(id -> id != faceId);
 +        }
-+        queue(new Operation(REMOVE, mUserId, mCallback, targets));
++        queue(new Operation(REMOVE, mUserId, mCallback, targets,
++                getErrorCallback(mCallback, mUserId)));
 +        return Status.OK;
 +    }
 +
@@ -1285,17 +1454,15 @@ new file mode 100644
 +                return Status.OK;
 +            }
 +        } catch (RuntimeException e) {
-+            mAvailable = false;
 +            Slog.e(TAG, "Cannot persist face attention preference", e);
 +        }
++        notifyUnavailable(getErrorCallback(mCallback, mUserId));
 +        try {
 +            final int status = mHal.command(112, bytes((byte) (mAttentionRequired ? 1 : 0)));
 +            if (status != 0) {
-+                mAvailable = false;
 +                Slog.e(TAG, "Cannot restore face attention setting: " + status);
 +            }
 +        } catch (RemoteException | RuntimeException e) {
-+            mAvailable = false;
 +            Slog.e(TAG, "Cannot restore face attention setting", e);
 +        }
 +        return Status.INTERNAL_ERROR;
@@ -1323,8 +1490,8 @@ new file mode 100644
 +            mLockout.reset();
 +            publishLockout();
 +            return Status.OK;
-+        } catch (IOException e) {
-+            mAvailable = false;
++        } catch (IOException | RuntimeException e) {
++            notifyUnavailable(getErrorCallback(mCallback, mUserId));
 +            Slog.e(TAG, "Cannot persist credential-confirmed lockout reset", e);
 +            return Status.INTERNAL_ERROR;
 +        }
@@ -1368,8 +1535,19 @@ new file mode 100644
 +        }
 +    }
 +
++    private void startCancellationTimeout(Operation operation) {
++        if (operation.cancelDeadline == 0) {
++            operation.cancelDeadline = mUptimeMillis.getAsLong() + CANCEL_TIMEOUT_MS;
++        }
++        armTimeout(operation, CANCEL_TIMEOUT_MS);
++    }
++
 +    private void armTimeout(Operation operation, long duration) {
 +        clearTimeout(operation);
++        if (operation.cancelDeadline != 0) {
++            duration = Math.min(duration,
++                    Math.max(0, operation.cancelDeadline - mUptimeMillis.getAsLong()));
++        }
 +        operation.timeout = () -> onTimeout(operation);
 +        mHandler.postDelayed(operation.timeout, duration);
 +    }
@@ -1385,7 +1563,8 @@ new file mode 100644
 +        if (!current(operation)) {
 +            return;
 +        }
-+        if (operation.phase == RUNNING && operation.kind != REMOVE) {
++        if (operation.cancelDeadline == 0
++                && operation.phase == RUNNING && operation.kind != REMOVE) {
 +            abort(operation, FaceError.TIMEOUT);
 +        } else {
 +            invalidate(operation, new IOException("Huawei face lifecycle timeout"));
@@ -1398,14 +1577,28 @@ new file mode 100644
 +
 +    private void invalidate(Operation operation, Exception error) {
 +        Slog.e(TAG, "Huawei face session is unavailable", error);
-+        mAvailable = false;
 +        clearTimeout(operation);
 +        eraseToken(operation);
-+        mCamera.stop();
 +        mOperation = null;
++        notifyUnavailable(operation.errorCallback);
++        mCamera.stop();
 +        releaseAbandonedOperation(operation);
-+        deliver(operation.callback, callback -> callback.onError(mDeviceId, operation.userId,
-+                FaceError.HW_UNAVAILABLE, 0));
++    }
++
++    private void notifyUnavailable(IntConsumer errorCallback) {
++        if (!mAvailable) {
++            return;
++        }
++        mAvailable = false;
++        errorCallback.accept(FaceError.HW_UNAVAILABLE);
++        mHandler.post(mOnUnavailable);
++    }
++
++    private IntConsumer getErrorCallback(IBiometricsFaceClientCallback callback, int userId) {
++        if (callback instanceof HidlToAidlCallbackConverter) {
++            return ((HidlToAidlCallbackConverter) callback).getHuaweiFaceErrorCallback();
++        }
++        return error -> deliver(callback, client -> client.onError(mDeviceId, userId, error, 0));
 +    }
 +
 +    private void releaseAbandonedOperation(Operation operation) {
@@ -2912,5 +3105,504 @@ new file mode 100644
 +        buffer.putLong(size);
 +        for (int value : values) buffer.putInt(value);
 +        return buffer.array();
++    }
++}
+diff --git a/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapterTest.java b/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapterTest.java
+index b6d086d..e668c48 100644
+--- a/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapterTest.java
++++ b/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HidlToAidlSensorAdapterTest.java
+@@ -25,6 +25,7 @@
+ import static org.mockito.ArgumentMatchers.anyLong;
+ import static org.mockito.ArgumentMatchers.eq;
+ import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.never;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+@@ -37,8 +38,8 @@
+ import android.hardware.face.FaceEnrollOptions;
+ import android.hardware.face.HidlFaceSensorConfig;
+ import android.os.Handler;
++import android.os.IHwBinder;
+ import android.os.RemoteException;
+-import android.os.UserHandle;
+ import android.os.test.TestLooper;
+ import android.platform.test.flag.junit.CheckFlagsRule;
+ import android.platform.test.flag.junit.DeviceFlagsValueProvider;
+@@ -59,6 +60,16 @@
+ import com.android.server.biometrics.sensors.face.aidl.FaceProvider;
+ import com.android.server.biometrics.sensors.face.aidl.FaceResetLockoutClient;
+ 
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.LongFunction;
++
+ import org.junit.Before;
+ import org.junit.Rule;
+ import org.junit.Test;
+@@ -222,12 +233,112 @@
+ 
+     @Test
+     public void serviceDiedTest() {
++        mHidlToAidlSensorAdapter.getLazySession().get();
+         mHidlToAidlSensorAdapter.setScheduler(mBiometricScheduler);
+         mHidlToAidlSensorAdapter.serviceDied(0 /* cookie */);
+-
+-        assertThat(mHidlToAidlSensorAdapter.getLazySession().get().getUserId()).isEqualTo(
+-                UserHandle.USER_NULL);
++        mLooper.dispatchAll();
++
++        assertThat(mHidlToAidlSensorAdapter.getSessionForUser(USER_ID)).isNull();
+         verify(mBiometricScheduler).reset();
++    }
++
++    @Test
++    public void concurrentFirstConnectionCreatesOneDaemon() throws Exception {
++        final IHwBinder binder = mock(IHwBinder.class);
++        when(mDaemon.asBinder()).thenReturn(binder);
++        when(binder.linkToDeath(any(), anyLong())).thenReturn(true);
++        final AtomicInteger creations = new AtomicInteger();
++        final CountDownLatch creationEntered = new CountDownLatch(1);
++        final CountDownLatch allowCreation = new CountDownLatch(1);
++        final CountDownLatch secondStarted = new CountDownLatch(1);
++        final HidlToAidlSensorAdapter sensor = newConnectingSensor(generation -> {
++            creations.incrementAndGet();
++            creationEntered.countDown();
++            try {
++                assertThat(allowCreation.await(2, TimeUnit.SECONDS)).isTrue();
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++                throw new AssertionError(e);
++            }
++            return mDaemon;
++        });
++        final ExecutorService executor = Executors.newFixedThreadPool(2);
++        try {
++            final Future<Boolean> first = executor.submit(() -> sensor.isHardwareDetected(TAG));
++            assertThat(creationEntered.await(2, TimeUnit.SECONDS)).isTrue();
++            final Future<Boolean> second = executor.submit(() -> {
++                secondStarted.countDown();
++                return sensor.isHardwareDetected(TAG);
++            });
++            assertThat(secondStarted.await(2, TimeUnit.SECONDS)).isTrue();
++            try {
++                second.get(100, TimeUnit.MILLISECONDS);
++                throw new AssertionError("Second connection bypassed pending publication");
++            } catch (TimeoutException expected) {
++                assertThat(creations.get()).isEqualTo(1);
++            }
++            allowCreation.countDown();
++
++            assertThat(first.get(2, TimeUnit.SECONDS)).isTrue();
++            assertThat(second.get(2, TimeUnit.SECONDS)).isTrue();
++            assertThat(creations.get()).isEqualTo(1);
++        } finally {
++            allowCreation.countDown();
++            executor.shutdownNow();
++        }
++    }
++
++    @Test
++    public void cleanupClosesOutsideLockAndIgnoresOldGeneration() throws Exception {
++        final HuaweiFaceAdapter first = mock(HuaweiFaceAdapter.class);
++        final HuaweiFaceAdapter second = mock(HuaweiFaceAdapter.class);
++        when(first.linkToVendorDeath(any(), anyLong())).thenReturn(true);
++        when(second.linkToVendorDeath(any(), anyLong())).thenReturn(true);
++        final AtomicLong generation = new AtomicLong();
++        final AtomicInteger creations = new AtomicInteger();
++        final HidlToAidlSensorAdapter sensor = newConnectingSensor(cookie -> {
++            generation.set(cookie);
++            return creations.incrementAndGet() == 1 ? first : second;
++        });
++        assertThat(sensor.isHardwareDetected(TAG)).isTrue();
++        final long firstGeneration = generation.get();
++        final ExecutorService executor = Executors.newSingleThreadExecutor();
++        try {
++            doAnswer(invocation -> {
++                assertThat(executor.submit(() -> sensor.isHardwareDetected(TAG))
++                        .get(2, TimeUnit.SECONDS)).isTrue();
++                return null;
++            }).when(first).close();
++
++            assertThat(sensor.clearDaemon(firstGeneration)).isTrue();
++            assertThat(generation.get()).isGreaterThan(firstGeneration);
++            assertThat(sensor.clearDaemon(firstGeneration)).isFalse();
++            sensor.serviceDied(firstGeneration);
++            mLooper.dispatchAll();
++
++            assertThat(creations.get()).isEqualTo(2);
++            verify(first).close();
++            verify(second, never()).close();
++        } finally {
++            executor.shutdownNow();
++        }
++    }
++
++    private HidlToAidlSensorAdapter newConnectingSensor(LongFunction<IBiometricsFace> factory) {
++        final HidlFaceSensorConfig config = new HidlFaceSensorConfig();
++        config.parse(String.format("%d:8:15", SENSOR_ID), mContext);
++        final HidlToAidlSensorAdapter sensor = new HidlToAidlSensorAdapter(mFaceProvider,
++                mContext, new Handler(mLooper.getLooper()), config,
++                mLockoutResetDispatcherForSensor, mBiometricContext,
++                false /* resetLockoutRequiresChallenge */, mInternalCleanupAndGetFeatureRunnable,
++                mAuthSessionCoordinator, null /* daemon */, mAidlResponseHandlerCallback) {
++            @Override
++            IBiometricsFace createDaemon(long generation) {
++                return factory.apply(generation);
++            }
++        };
++        sensor.init(mLockoutResetDispatcherForSensor, mFaceProvider);
++        return sensor;
+     }
+ 
+     private void setLockoutTimed() {
+diff --git a/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapterTest.java b/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapterTest.java
+new file mode 100644
+index 0000000..ec7d11d
+--- /dev/null
++++ b/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/hidl/HuaweiFaceAdapterTest.java
+@@ -0,0 +1,249 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.biometrics.sensors.face.hidl;
++
++import static com.google.common.truth.Truth.assertThat;
++
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.doThrow;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.times;
++import static org.mockito.Mockito.verify;
++
++import android.content.Context;
++import android.hardware.biometrics.face.V1_0.FaceError;
++import android.hardware.biometrics.face.V1_0.IBiometricsFaceClientCallback;
++import android.hardware.biometrics.face.V1_0.Status;
++import android.os.Handler;
++import android.os.SystemClock;
++import android.os.test.TestLooper;
++
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.mockito.Mock;
++import org.mockito.junit.MockitoJUnit;
++import org.mockito.junit.MockitoRule;
++
++import java.io.IOException;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.concurrent.atomic.AtomicLong;
++
++public class HuaweiFaceAdapterTest {
++    private static final int USER_ID = 2;
++    private static final int FACE_ID = 7;
++    private static final long DEVICE_ID = 42;
++
++    @Rule public final MockitoRule mMockito = MockitoJUnit.rule();
++    @Mock private Context mContext;
++    @Mock private HuaweiFaceHal mHal;
++    @Mock private HuaweiFaceCamera mCamera;
++    @Mock private HuaweiFaceLockout mLockout;
++    @Mock private IBiometricsFaceClientCallback mCallback;
++    @Mock private Runnable mOnUnavailable;
++
++    private final TestLooper mLooper = new TestLooper();
++    private final AtomicLong mUptime = new AtomicLong(10_000);
++    private HuaweiFaceAdapter mAdapter;
++    private HuaweiFaceHal.Callback mVendorCallback;
++
++    @Before
++    public void setUp() throws Exception {
++        doAnswer(invocation -> {
++            mVendorCallback = invocation.getArgument(0);
++            return DEVICE_ID;
++        }).when(mHal).setNotify(any());
++        mAdapter = new HuaweiFaceAdapter(mContext, new Handler(mLooper.getLooper()),
++                mHal, mCamera, mOnUnavailable, mUptime::get);
++        mAdapter.setCallback(mCallback);
++        setField("mUserId", USER_ID);
++        setField("mCallbackUserId", USER_ID);
++        setField("mFaceIds", new ArrayList<>(Arrays.asList(FACE_ID)));
++        setField("mLockout", mLockout);
++    }
++
++    @Test
++    public void cancelDuringInitKeepsDeadlineThroughRelease() throws Exception {
++        assertThat(mAdapter.authenticate(0)).isEqualTo(Status.OK);
++        mLooper.dispatchAll();
++        mAdapter.cancel();
++        mLooper.dispatchAll();
++        advanceTime(1_500);
++        sendEvent(7, 0, 0, 0);
++        verify(mHal).release(any());
++
++        advanceTime(499);
++        verify(mOnUnavailable, never()).run();
++        advanceTime(1);
++
++        verify(mCallback).onError(DEVICE_ID, USER_ID, FaceError.HW_UNAVAILABLE, 0);
++        verify(mOnUnavailable).run();
++        sendEvent(8, 0, 0, 0);
++        verify(mCallback, never()).onError(anyLong(), anyInt(), eq(FaceError.CANCELED), anyInt());
++    }
++
++    @Test
++    public void repeatedCancelKeepsDeadlineThroughRelease() throws Exception {
++        startAuthentication();
++        mAdapter.cancel();
++        mLooper.dispatchAll();
++        advanceTime(1_000);
++        mAdapter.cancel();
++        sendEvent(5, 0, 0, 0);
++        advanceTime(1_000);
++
++        verify(mHal, times(1)).cancelAuthenticate();
++        verify(mCallback).onError(DEVICE_ID, USER_ID, FaceError.HW_UNAVAILABLE, 0);
++        verify(mOnUnavailable).run();
++    }
++
++    @Test
++    public void canceledEnrollmentKeepsDeadlineThroughRollback() throws Exception {
++        setField("mFaceIds", new ArrayList<Integer>());
++        setField("mChallenge", 1L);
++        setField("mChallengeDeadline", SystemClock.elapsedRealtime() + 100_000);
++        final ArrayList<Byte> hat = new ArrayList<>();
++        for (int i = 0; i < 69; i++) {
++            hat.add((byte) 0);
++        }
++        assertThat(mAdapter.enroll(hat, 60, new ArrayList<>())).isEqualTo(Status.OK);
++        mLooper.dispatchAll();
++        sendEvent(7, 0, 0, 0);
++        cameraReady();
++        mAdapter.cancel();
++        mLooper.dispatchAll();
++        advanceTime(500);
++        sendEvent(1, FACE_ID, USER_ID, 0);
++        advanceTime(500);
++        sendEvent(8, 0, 0, 0);
++        verify(mHal).remove(FACE_ID, USER_ID);
++        advanceTime(1_000);
++
++        verify(mCallback).onError(DEVICE_ID, USER_ID, FaceError.HW_UNAVAILABLE, 0);
++        verify(mOnUnavailable).run();
++        sendEvent(6, USER_ID, 0, 0);
++        verify(mCallback, never()).onEnrollResult(anyLong(), anyInt(), anyInt(), anyInt());
++        verify(mOnUnavailable, times(1)).run();
++    }
++
++    @Test
++    public void lockoutWriteFailureNotifiesOwnerOnce() throws Exception {
++        doThrow(new IOException("Lockout write failed")).when(mLockout).reset();
++        final ArrayList<Byte> hat = new ArrayList<>();
++        for (int i = 0; i < 69; i++) {
++            hat.add((byte) 0);
++        }
++        assertThat(mAdapter.resetLockout(hat)).isEqualTo(Status.INTERNAL_ERROR);
++        mLooper.dispatchAll();
++
++        verify(mCallback).onError(DEVICE_ID, USER_ID, FaceError.HW_UNAVAILABLE, 0);
++        verify(mOnUnavailable).run();
++        assertThat(mAdapter.resetLockout(hat)).isEqualTo(Status.ILLEGAL_ARGUMENT);
++        mLooper.dispatchAll();
++        verify(mOnUnavailable, times(1)).run();
++    }
++
++    @Test
++    public void lockoutRuntimeWriteFailureNotifiesOwnerOnce() throws Exception {
++        doThrow(new SecurityException("Lockout write denied")).when(mLockout).reset();
++        final ArrayList<Byte> hat = new ArrayList<>();
++        for (int i = 0; i < 69; i++) {
++            hat.add((byte) 0);
++        }
++        assertThat(mAdapter.resetLockout(hat)).isEqualTo(Status.INTERNAL_ERROR);
++        mLooper.dispatchAll();
++
++        verify(mCallback).onError(DEVICE_ID, USER_ID, FaceError.HW_UNAVAILABLE, 0);
++        verify(mOnUnavailable).run();
++        mLooper.dispatchAll();
++        verify(mOnUnavailable, times(1)).run();
++    }
++
++    @Test
++    public void attentionWriteFailureNotifiesOwnerOnce() throws Exception {
++        doThrow(new SecurityException("Attention preference write denied"))
++                .when(mContext).getContentResolver();
++        final ArrayList<Byte> hat = new ArrayList<>();
++        for (int i = 0; i < 69; i++) {
++            hat.add((byte) 0);
++        }
++        assertThat(mAdapter.setFeature(
++                android.hardware.biometrics.face.V1_0.Feature.REQUIRE_ATTENTION,
++                false, hat, FACE_ID)).isEqualTo(Status.INTERNAL_ERROR);
++        mLooper.dispatchAll();
++
++        verify(mCallback).onError(DEVICE_ID, USER_ID, FaceError.HW_UNAVAILABLE, 0);
++        verify(mOnUnavailable).run();
++        mLooper.dispatchAll();
++        verify(mOnUnavailable, times(1)).run();
++    }
++
++    @Test
++    public void closeDiscardsPendingTimeoutAndVendorCallbacks() throws Exception {
++        startAuthentication();
++        mAdapter.cancel();
++        mLooper.dispatchAll();
++        mAdapter.close();
++        advanceTime(2_000);
++        sendEvent(5, 0, 0, 0);
++        sendEvent(8, 0, 0, 0);
++
++        verify(mCallback, never()).onError(anyLong(), anyInt(), anyInt(), anyInt());
++        verify(mOnUnavailable, never()).run();
++    }
++
++    private void startAuthentication() throws Exception {
++        assertThat(mAdapter.authenticate(0)).isEqualTo(Status.OK);
++        mLooper.dispatchAll();
++        sendEvent(7, 0, 0, 0);
++        cameraReady();
++    }
++
++    private void cameraReady() throws Exception {
++        final Method method = HuaweiFaceAdapter.class.getDeclaredMethod("onCameraReady");
++        method.setAccessible(true);
++        method.invoke(mAdapter);
++    }
++
++    private void sendEvent(int event, int first, int second, int third) throws Exception {
++        final Field field = HuaweiFaceHal.Callback.class.getDeclaredField("mListener");
++        field.setAccessible(true);
++        final HuaweiFaceHal.EventListener listener =
++                (HuaweiFaceHal.EventListener) field.get(mVendorCallback);
++        new Handler(mLooper.getLooper()).post(() -> listener.onEvent(event, first, second, third));
++        mLooper.dispatchAll();
++    }
++
++    private void setField(String name, Object value) throws Exception {
++        final Field field = HuaweiFaceAdapter.class.getDeclaredField(name);
++        field.setAccessible(true);
++        field.set(mAdapter, value);
++    }
++
++    private void advanceTime(long millis) {
++        mUptime.addAndGet(millis);
++        mLooper.moveTimeForward(millis);
++        mLooper.dispatchAll();
++    }
++}
+diff --git a/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/aidl/HuaweiFaceResponseHandlerTest.java b/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/aidl/HuaweiFaceResponseHandlerTest.java
+new file mode 100644
+index 0000000..7ed701b
+--- /dev/null
++++ b/services/tests/servicestests/src/com/android/server/biometrics/sensors/face/aidl/HuaweiFaceResponseHandlerTest.java
+@@ -0,0 +1,83 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.server.biometrics.sensors.face.aidl;
++
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import android.content.Context;
++import android.hardware.biometrics.BiometricFaceConstants;
++import android.os.Handler;
++import android.os.test.TestLooper;
++
++import com.android.server.biometrics.sensors.AuthSessionCoordinator;
++import com.android.server.biometrics.sensors.BiometricScheduler;
++import com.android.server.biometrics.sensors.LockoutResetDispatcher;
++import com.android.server.biometrics.sensors.LockoutTracker;
++import com.android.server.biometrics.sensors.face.FaceUtils;
++
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.mockito.Mock;
++import org.mockito.junit.MockitoJUnit;
++import org.mockito.junit.MockitoRule;
++
++import java.util.function.IntConsumer;
++
++public class HuaweiFaceResponseHandlerTest {
++    @Rule public final MockitoRule mMockito = MockitoJUnit.rule();
++    @Mock private BiometricScheduler mScheduler;
++    @Mock private FaceAuthenticationClient mClient;
++    @Mock private FaceAuthenticationClient mNextClient;
++    @Mock private AidlResponseHandler.AidlResponseHandlerCallback mOwnerCallback;
++
++    private final TestLooper mLooper = new TestLooper();
++    private AidlResponseHandler mResponseHandler;
++
++    @Before
++    public void setUp() {
++        when(mScheduler.getHandler()).thenReturn(new Handler(mLooper.getLooper()));
++        when(mScheduler.getCurrentClient()).thenReturn(mClient);
++        mResponseHandler = new AidlResponseHandler(mock(Context.class), mScheduler, 4, 2,
++                mock(LockoutTracker.class), mock(LockoutResetDispatcher.class),
++                mock(AuthSessionCoordinator.class), mOwnerCallback, mock(FaceUtils.class));
++    }
++
++    @Test
++    public void terminalErrorReachesOriginalClient() {
++        mResponseHandler.getHuaweiFaceErrorCallback().accept(
++                BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE);
++        mLooper.dispatchAll();
++
++        verify(mClient).onError(BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE, 0);
++        verify(mOwnerCallback, never()).onHardwareUnavailable();
++    }
++
++    @Test
++    public void lateErrorDiscardsReplacedClient() {
++        final IntConsumer errorCallback = mResponseHandler.getHuaweiFaceErrorCallback();
++        when(mScheduler.getCurrentClient()).thenReturn(mNextClient);
++        errorCallback.accept(BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE);
++        mLooper.dispatchAll();
++
++        verify(mClient, never()).onError(BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE, 0);
++        verify(mNextClient, never()).onError(BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE, 0);
++        verify(mOwnerCallback, never()).onHardwareUnavailable();
++    }
++
++    @Test
++    public void queuedErrorDiscardsReplacedClient() {
++        mResponseHandler.getHuaweiFaceErrorCallback().accept(
++                BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE);
++        when(mScheduler.getCurrentClient()).thenReturn(mNextClient);
++        mLooper.dispatchAll();
++
++        verify(mClient, never()).onError(BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE, 0);
++        verify(mNextClient, never()).onError(BiometricFaceConstants.FACE_ERROR_HW_UNAVAILABLE, 0);
 +    }
 +}

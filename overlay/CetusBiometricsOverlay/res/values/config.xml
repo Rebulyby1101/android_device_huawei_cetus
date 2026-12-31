@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <resources>
+    <!-- Physical-pixel path from CET-AL00 4.0.0.128 DisplayDeviceInfo.
+         The path origin is the center of the native 1224x2700 panel's top edge. -->
+    <string name="config_mainBuiltInDisplayCutout" translatable="false">M-36,122l72,0l0,-122l-72,0z</string>
+    <dimen name="rounded_corner_radius">98px</dimen>
+
     <bool name="config_huaweiUdfps">true</bool>
     <bool name="config_huaweiFace">true</bool>
     <integer name="config_faceMaxTemplatesPerUser">1</integer>

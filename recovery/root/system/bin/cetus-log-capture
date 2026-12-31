@@ -5,56 +5,213 @@ umask 077
 LOG_ROOT=/log/twrp
 FALLBACK_DIR=/cetus-logs
 BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-case "$BOOT_ID" in
-    ""|*[!a-zA-Z0-9._-]*) BOOT_ID=unknown-$$ ;;
-esac
 LOG_DIR=$LOG_ROOT/$BOOT_ID
 CAPTURE_FILES="boot.txt runtime-unpack.log init-ramdisk.log runtime-fdt.dtb module-load.log adsp-init.log hardware-readiness.log recovery-start.log recovery-start-state.log debug-reboot.log usb-init.log aptouch.log input-devices.log loaded-modules.log hardware-state.log dmesg.log mounts.log twrp-recovery.log logcat.log collector.log"
 mkdir -p "$FALLBACK_DIR"
 
-copy_fallback() {
-    grep -q ' /log ext4 ' /proc/mounts || return 1
+valid_boot_id() {
+    [ "${#1}" -eq 36 ] || return 1
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+}
+
+log_is_mounted() {
+    [ "$LOG_ROOT" = "/log/twrp" ] && [ "$LOG_DIR" = "$LOG_ROOT/$BOOT_ID" ] || return 1
+    valid_boot_id "$BOOT_ID" || return 1
+    [ ! -L "/log" ] && [ "$(readlink -f "/log")" = "/log" ] || return 1
+    # Reject overmounts anywhere in the managed tree before writing or pruning.
+    awk -v log_mount="/log" -v root="$LOG_ROOT" '
+        $2 == log_mount { mounted = ($3 == "ext4") }
+        $2 == root || index($2, root "/") == 1 { nested = 1 }
+        END { exit !(mounted && !nested) }
+    ' /proc/mounts
+}
+
+safe_boot_dir() {
+    valid_boot_id "${1##*/}" && [ "$1" = "$LOG_ROOT/${1##*/}" ] &&
+        [ -d "$1" ] && [ ! -L "$1" ] && [ "$(readlink -f "$1")" = "$1" ]
+}
+
+boot_order() {
+    local directory=$1 sequence owner previous extra
+    [ -f "$directory/.cetus-boot-order" ] && [ ! -L "$directory/.cetus-boot-order" ] || return 1
+    IFS=' ' read -r sequence owner previous extra < "$directory/.cetus-boot-order" || return 1
+    case "$sequence" in ""|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#sequence}" -le 9 ] && [ "$owner" = "${directory##*/}" ] && [ -z "$extra" ] || return 1
+    if [ "$previous" != - ]; then
+        valid_boot_id "$previous" && [ "$previous" != "$owner" ] || return 1
+    fi
+    printf '%s:%s\n' "$sequence" "$previous"
+}
+
+managed_boot_dir() {
+    safe_boot_dir "$1" || return 1
+    boot_order "$1" >/dev/null && return 0
+    # Recognize existing collector directories without trusting names alone.
+    local marker
+    for marker in boot.txt capture-manifest.txt last-update; do
+        if [ -f "$1/$marker" ] && [ ! -L "$1/$marker" ] &&
+           grep -Fxq "boot_id=${1##*/}" "$1/$marker"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+available_kib() {
+    local available
+    available=$(df -Pk "/log" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    case "$available" in ""|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$available"
+}
+
+atomic_copy() {
+    local source_file=$1 destination=$2 temporary_file size available
+    log_is_mounted && safe_boot_dir "$LOG_DIR" || return 1
+    [ "${destination%/*}" = "$LOG_DIR" ] && [ ! -L "$destination" ] || return 1
+    [ ! -e "$destination" ] || [ -f "$destination" ] || return 1
+    [ -f "$source_file" ] && [ ! -L "$source_file" ] && [ -s "$source_file" ] || return 1
+    size=$(wc -c < "$source_file") || return 1
+    available=$(available_kib) || return 1
+    [ "$available" -ge $(((size + 4095) / 4096 * 4 + 256)) ] || return 1
+    temporary_file=$(mktemp "$LOG_DIR/.cetus-copy.XXXXXX") || return 1
+    if cp -f "$source_file" "$temporary_file" 2>/dev/null &&
+       [ -s "$temporary_file" ] && cmp -s "$source_file" "$temporary_file" &&
+       [ ! -L "$destination" ] && [ ! -d "$destination" ] &&
+       mv -f "$temporary_file" "$destination" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$temporary_file"
+    return 1
+}
+
+prepare_persistence() {
+    log_is_mounted || return 1
     [ ! -L "$LOG_ROOT" ] && [ ! -L "$LOG_DIR" ] || return 1
-    mkdir -p "$LOG_DIR" || return 1
-    chmod 0755 "$LOG_ROOT" "$LOG_DIR"
-    if [ ! -e "$LOG_ROOT/latest" ] || [ -L "$LOG_ROOT/latest" ]; then
-        ln -sfn "$BOOT_ID" "$LOG_ROOT/latest"
+    mkdir -p "$LOG_ROOT" || return 1
+    [ "$(readlink -f "$LOG_ROOT")" = "$LOG_ROOT" ] || return 1
+    if [ -e "$LOG_DIR" ]; then safe_boot_dir "$LOG_DIR" || return 1; fi
+    [ ! -L "$LOG_DIR/.cetus-boot-order" ] || return 1
+
+    local records= directory id order sequence max_sequence=0 newest_sequence=0
+    local newest=- previous=- history_count=0 count=1 latest current_order current_sequence
+    for directory in "$LOG_ROOT"/*; do
+        managed_boot_dir "$directory" || continue
+        id=${directory##*/}
+        order=$(boot_order "$directory") || order=0:-
+        sequence=${order%%:*}
+        records="$records $sequence:$id"
+        [ "$sequence" -le "$max_sequence" ] || max_sequence=$sequence
+        [ "$id" != "$BOOT_ID" ] || continue
+        history_count=$((history_count + 1))
+        count=$((count + 1))
+        if [ "$sequence" -gt "$newest_sequence" ]; then
+            newest_sequence=$sequence
+            newest=$id
+        fi
+    done
+    current_order=$(boot_order "$LOG_DIR") || current_order=
+    if [ -n "$current_order" ]; then
+        current_sequence=${current_order%%:*}
+        previous=${current_order#*:}
+    else
+        [ "$max_sequence" -lt 999999999 ] || return 1
+        current_sequence=$((max_sequence + 1))
+    fi
+    if [ "$previous" = - ] || ! managed_boot_dir "$LOG_ROOT/$previous"; then
+        previous=$newest
+        if [ "$previous" = - ] && [ -L "$LOG_ROOT/latest" ]; then
+            latest=$(readlink "$LOG_ROOT/latest")
+            if [ "$latest" != "$BOOT_ID" ] && valid_boot_id "$latest" &&
+               managed_boot_dir "$LOG_ROOT/$latest"; then
+                previous=$latest
+            fi
+        fi
+        if [ "$previous" = - ] && [ "$history_count" -eq 1 ]; then
+            for order in $records; do
+                id=${order#*:}
+                [ "$id" = "$BOOT_ID" ] || previous=$id
+            done
+        fi
     fi
 
-    local copied=0 failed=0 name source_file temporary_file
-    for name in $CAPTURE_FILES capture-manifest.txt; do
+    # Budget only positive snapshot growth, one atomic-copy temporary, and 256 KiB.
+    # Vendor logs can occupy most of /log, so no partition-wide free-space target.
+    local needed=256 largest=0 name source_file size old_size growth available record
+    for name in $CAPTURE_FILES capture-manifest.txt "$FALLBACK_DIR"/pstore-*; do
+        name=${name##*/}
         source_file="$FALLBACK_DIR/$name"
-        [ -s "$source_file" ] || continue
-        temporary_file="$LOG_DIR/$name.tmp.$$"
-        if cp -f "$source_file" "$temporary_file" 2>/dev/null &&
-           mv -f "$temporary_file" "$LOG_DIR/$name" 2>/dev/null; then
+        [ -f "$source_file" ] && [ ! -L "$source_file" ] && [ -s "$source_file" ] || continue
+        size=$(wc -c < "$source_file") || return 1
+        size=$(((size + 4095) / 4096 * 4))
+        old_size=0
+        if [ -f "$LOG_DIR/$name" ] && [ ! -L "$LOG_DIR/$name" ]; then
+            old_size=$(wc -c < "$LOG_DIR/$name") || return 1
+            old_size=$(((old_size + 4095) / 4096 * 4))
+        fi
+        growth=$((size - old_size))
+        [ "$growth" -le 0 ] || needed=$((needed + growth))
+        [ "$size" -le "$largest" ] || largest=$size
+    done
+    needed=$((needed + largest))
+    available=$(available_kib) || return 1
+    records=$(printf '%s\n' $records | sort -n)
+    for record in $records; do
+        [ "$count" -gt 3 ] || [ "$available" -lt "$needed" ] || break
+        id=${record#*:}
+        [ "$id" != "$BOOT_ID" ] && [ "$id" != "$previous" ] || continue
+        # With ambiguous legacy history, preserve it until a new boot establishes order.
+        [ "$previous" != - ] || continue
+        directory="$LOG_ROOT/$id"
+        log_is_mounted && managed_boot_dir "$directory" || return 1
+        rm -rf -- "$directory" || return 1
+        [ ! -e "$directory" ] && [ ! -L "$directory" ] || return 1
+        count=$((count - 1))
+        available=$(available_kib) || return 1
+    done
+
+    log_is_mounted || return 1
+    mkdir -p "$LOG_DIR" || return 1
+    chmod 0755 "$LOG_ROOT" "$LOG_DIR" || return 1
+    if [ "$current_order" != "$current_sequence:$previous" ]; then
+        local order_file
+        order_file=$(mktemp "$FALLBACK_DIR/.cetus-order.XXXXXX") || return 1
+        if ! { printf '%s %s %s\n' "$current_sequence" "$BOOT_ID" "$previous" > "$order_file" &&
+               atomic_copy "$order_file" "$LOG_DIR/.cetus-boot-order"; }; then
+            rm -f "$order_file"
+            return 1
+        fi
+        rm -f "$order_file"
+    fi
+    if [ ! -e "$LOG_ROOT/latest" ] || [ -L "$LOG_ROOT/latest" ]; then
+        ln -sfn "$BOOT_ID" "$LOG_ROOT/latest" || return 1
+    fi
+}
+
+copy_fallback() {
+    prepare_persistence || return 1
+    local copied=0 failed=0 name source_file temporary_file
+    for name in $CAPTURE_FILES capture-manifest.txt "$FALLBACK_DIR"/pstore-*; do
+        name=${name##*/}
+        source_file="$FALLBACK_DIR/$name"
+        [ -f "$source_file" ] && [ ! -L "$source_file" ] && [ -s "$source_file" ] || continue
+        if atomic_copy "$source_file" "$LOG_DIR/$name"; then
             copied=$((copied + 1))
         else
-            rm -f "$temporary_file"
             failed=1
         fi
     done
-    for source_file in "$FALLBACK_DIR"/pstore-*; do
-        [ -s "$source_file" ] || continue
-        name=${source_file##*/}
-        temporary_file="$LOG_DIR/$name.tmp.$$"
-        if cp -f "$source_file" "$temporary_file" 2>/dev/null &&
-           mv -f "$temporary_file" "$LOG_DIR/$name" 2>/dev/null; then
-            copied=$((copied + 1))
-        else
-            rm -f "$temporary_file"
+    if temporary_file=$(mktemp "$FALLBACK_DIR/.cetus-last-update.XXXXXX"); then
+        if ! { { date &&
+                 printf 'boot_id=%s\npersisted_files=%s\ncopy_failed=%s\n' "$BOOT_ID" "$copied" "$failed" &&
+                 cat /proc/uptime; } > "$temporary_file" &&
+               atomic_copy "$temporary_file" "$LOG_DIR/last-update"; }; then
             failed=1
         fi
-    done
-    temporary_file="$LOG_DIR/last-update.tmp.$$"
-    {
-        date
-        echo "boot_id=$BOOT_ID"
-        echo "persisted_files=$copied"
-        echo "copy_failed=$failed"
-        cat /proc/uptime
-    } > "$temporary_file" && mv -f "$temporary_file" "$LOG_DIR/last-update"
-    sync
+        rm -f "$temporary_file"
+    else
+        failed=1
+    fi
+    sync || failed=1
     [ "$failed" -eq 0 ]
 }
 

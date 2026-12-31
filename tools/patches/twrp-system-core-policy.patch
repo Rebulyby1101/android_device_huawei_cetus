@@ -1,0 +1,29 @@
+--- a/init/selinux.cpp
++++ b/init/selinux.cpp
+@@ -480,9 +480,10 @@
+ }
+ 
+ bool OpenMonolithicPolicy(PolicyFile* policy_file) {
+-    static constexpr char kSepolicyFile[] = "/sepolicy";
+-
+-    LOG(VERBOSE) << "Opening SELinux policy from monolithic file";
++    const char* kSepolicyFile = access("/cetus-recovery-init-diagnostics", F_OK) == 0
++            ? "/cetus/sepolicy" : "/sepolicy";
++
++    LOG(INFO) << "Opening SELinux policy from " << kSepolicyFile;
+     policy_file->fd.reset(open(kSepolicyFile, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+     if (policy_file->fd < 0) {
+         PLOG(ERROR) << "Failed to open monolithic SELinux policy";
+@@ -495,8 +496,10 @@
+ void ReadPolicy(std::string* policy) {
+     PolicyFile policy_file;
+ 
+-    bool ok = IsSplitPolicyDevice() ? OpenSplitPolicy(&policy_file)
+-                                    : OpenMonolithicPolicy(&policy_file);
++    bool use_split_policy = access("/cetus-recovery-init-diagnostics", F_OK) != 0 &&
++            IsSplitPolicyDevice();
++    bool ok = use_split_policy ? OpenSplitPolicy(&policy_file)
++                               : OpenMonolithicPolicy(&policy_file);
+     if (!ok) {
+         LOG(FATAL) << "Unable to open SELinux policy";
+     }

@@ -1,0 +1,56 @@
+diff --git a/soong/makevars.go b/soong/makevars.go
+--- a/soong/makevars.go
++++ b/soong/makevars.go
+@@ -1,14 +1,23 @@
+-package twrp
+-
+-import (
+-	"android/soong/android"
+-)
+-
+-func getMakeVars(ctx android.BaseContext, mVar string) string {
+-	makeVars := ctx.Config().VendorConfig("makeVarsPlugin")
+-	var makeVar = ""
+-	if makeVars.IsSet(mVar) {
+-		makeVar = makeVars.String(mVar)
+-	}
+-	return makeVar
+-}
++package twrp
++
++import (
++	"strings"
++
++	"android/soong/android"
++)
++
++func getMakeVars(ctx android.BaseContext, mVar string) string {
++	for _, namespace := range []string{"makeVarsPlugin", "twrpVarsPlugin"} {
++		makeVars := ctx.Config().VendorConfig(namespace)
++		if makeVars.IsSet(mVar) {
++			return makeVars.String(mVar)
++		}
++	}
++	// Current vendor/twrp exports shared options with lowercase keys.
++	globalVars := ctx.Config().VendorConfig("twrpGlobalVars")
++	globalKey := strings.ToLower(mVar)
++	if globalVars.IsSet(globalKey) {
++		return globalVars.String(globalKey)
++	}
++	return ""
++}
+diff --git a/prebuilt/Android.mk b/prebuilt/Android.mk
+old mode 100755
+new mode 100644
+index e300bf9..1e7c0f8
+--- a/prebuilt/Android.mk
++++ b/prebuilt/Android.mk
+@@ -397,6 +397,8 @@ LOCAL_MODULE := relink_libraries
+ LOCAL_MODULE_TAGS := optional
+ LOCAL_MODULE_CLASS := EXECUTABLES
+ LOCAL_MODULE_PATH := $(TARGET_RECOVERY_ROOT_OUT)/
++# Refresh the staged input parser whenever libminuitwrp is rebuilt.
++LOCAL_ADDITIONAL_DEPENDENCIES += $(TARGET_OUT_SHARED_LIBRARIES)/libminuitwrp.so $(RELINK)
+ ifneq ($(TARGET_ARCH), arm64)
+     ifneq ($(TARGET_ARCH), x86_64)
+         LOCAL_POST_INSTALL_CMD += $(RELINK) $(TARGET_RECOVERY_ROOT_OUT)/system/lib $(RECOVERY_LIBRARY_SOURCE_FILES)

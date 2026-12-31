@@ -1,0 +1,103 @@
+diff --git a/Android.mk b/Android.mk
+--- a/Android.mk
++++ b/Android.mk
+@@ -381,6 +381,9 @@
+ endif
+ ifneq ($(TW_DEFAULT_BRIGHTNESS),)
+ 	LOCAL_CFLAGS += -DTW_DEFAULT_BRIGHTNESS=$(TW_DEFAULT_BRIGHTNESS)
++endif
++ifeq ($(TARGET_DEVICE),cetus)
++	LOCAL_CFLAGS += -DOF_CETUS_BATTERY_GAUGES
+ endif
+ ifneq ($(TW_CUSTOM_BATTERY_PATH),)
+ 	LOCAL_CFLAGS += -DTW_CUSTOM_BATTERY_PATH=$(TW_CUSTOM_BATTERY_PATH)
+diff --git a/data.cpp b/data.cpp
+--- a/data.cpp
++++ b/data.cpp
+@@ -1367,6 +1367,64 @@
+ 	pthread_mutex_unlock(&m_valuesLock);
+ }
+ 
++#ifdef OF_CETUS_BATTERY_GAUGES
++// Huawei's main supply can report Full even while both fuel gauges fall.
++// This is a display-only reader: do not alter charging or storage policy.
++struct CetusBattery {
++    int level;
++    bool charging;
++};
++
++static std::string cetus_power_value(const std::string& path) {
++    FILE* file = fopen(path.c_str(), "r");
++    if (!file) return {};
++    char buffer[32];
++    const size_t n = fread(buffer, 1, sizeof(buffer), file);
++    const bool valid = n > 0 && n < sizeof(buffer) && !ferror(file);
++    fclose(file);
++    if (!valid) return {};
++    return std::string(buffer, n - (buffer[n - 1] == '\n' ? 1 : 0));
++}
++
++static CetusBattery cetus_read_battery(const std::string& root) {
++    int lowest = 100;
++    for (const char* supply : {"battery", "battery_gauge", "bk_battery"}) {
++        const auto raw = cetus_power_value(root + supply + "/capacity");
++        if (raw.empty() || raw.size() > 3 || (raw.size() > 1 && raw[0] == '0'))
++            return {-1, false};
++        int level = 0;
++        for (char c : raw) {
++            if (c < '0' || c > '9') return {-1, false};
++            level = level * 10 + c - '0';
++        }
++        if (level > 100) return {-1, false};
++        if (level < lowest) lowest = level;
++    }
++    const bool charging = cetus_power_value(root + "usb/online") == "1" &&
++        cetus_power_value(root + "battery/status") == "Charging" &&
++        cetus_power_value(root + "bk_battery/status") == "Charging";
++    return {lowest, charging};
++}
++
++static std::string cetus_battery_value(const std::string& root, const std::string& key) {
++    // The GUI reads percent, charging icon and text separately on each render.
++    // Use one snapshot per thread and boot-time second, not the editable RTC.
++    static thread_local time_t cached_sec = -1;
++    static thread_local CetusBattery sample = {-1, false};
++    struct timespec now;
++    const bool timed = clock_gettime(CLOCK_BOOTTIME, &now) == 0;
++    if (!timed || cached_sec != now.tv_sec) {
++        sample = cetus_read_battery(root);
++        cached_sec = timed ? now.tv_sec : -1;
++    }
++    if (key == "charging_now") return sample.charging ? "1" : "0";
++    if (sample.level < 0) return key == "tw_battery" ? "--" : "--%";
++    auto text = std::to_string(sample.level);
++    if (key == "tw_battery_charge") text += sample.charging ? "%+" : "% ";
++    return text;
++}
++#endif
++
+ // Magic Values
+ int DataManager::GetMagicValue(const string & varName, string & value)
+ {
+@@ -1437,6 +1495,13 @@
+       value = TWFunc::to_string(convert_temp);
+       return 0;
+     }
++#ifdef OF_CETUS_BATTERY_GAUGES
++  else if (varName == "tw_battery" || varName == "tw_battery_charge" || varName == "charging_now")
++    {
++      value = cetus_battery_value("/sys/class/power_supply/", varName);
++      return 0;
++    }
++#else
+   else if (varName == "tw_battery" || varName == "tw_battery_charge")
+     {
+       char tmp[16];
+@@ -1496,6 +1561,7 @@
+       value = tmp;
+       return 0;
+     }
++#endif
+   return -1;
+ }
+ 
